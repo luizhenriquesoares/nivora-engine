@@ -1,6 +1,53 @@
 # Nivora Engine 0.2
 
-Conversor local de LAS/LAZ 1.4 com formatos de ponto 6, 7 ou 8 para COPC. Protótipo em Rust, testado em macOS arm64. O caminho rápido usa las, laz, Rayon e copc-core. O módulo src/fast.rs monta a octree e escreve COPC diretamente. A rota em disco usa copc-writer. Não requer PDAL, PotreeConverter, servidor ou conta cloud para converter.
+Conversor local de LAS/LAZ 1.4 com formatos de ponto 6, 7 ou 8 para COPC. Protótipo em Rust, testado em macOS arm64. A conversão roda localmente, sem servidor, conta de nuvem ou instalação do PDAL e do PotreeConverter.
+
+## Arquitetura
+
+O comando `nivora convert` lê o cabeçalho e escolhe como construir a octree. As duas rotas geram um único arquivo COPC que permite consultar uma região ou um nível de detalhe.
+
+```mermaid
+flowchart TD
+    input[("LAS ou LAZ 1.4<br/>Formatos 6, 7 e 8")] --> cli["nivora convert<br/>Confere formato, WKT e destino"]
+    cli --> fit{"Registros cabem no orçamento<br/>e índices cabem em 32 bits?"}
+    fit -->|Sim| read
+    fit -->|Não| stream
+
+    subgraph fast["Em memória · fast.rs"]
+        read["Leitura paralela com Rayon<br/>100.000 pontos por bloco"]
+        read --> tree["Octree de índices de 32 bits<br/>Amostragem por nível de detalhe"]
+        tree --> encode["Compressão LAZ por nó em paralelo<br/>Gravação em ordem de árvore"]
+    end
+
+    subgraph disk["Em disco · copc-writer"]
+        stream["Leitura sequencial<br/>65.536 pontos por lote"]
+        stream --> spill[("Registros e índices temporários<br/>Mapeamento em memória")]
+        spill --> writer["Construção da octree<br/>Compressão e escrita COPC"]
+    end
+
+    encode --> tmp[("COPC temporário no destino")]
+    writer --> tmp
+    tmp --> check{"Contagem confere e registro<br/>COPC Info presente?"}
+    check -->|Sim| output[("Arquivo .copc.laz<br/>Sem sobrescrever o destino")]
+    check -->|Não| fail["Retorna erro sem publicar"]
+
+    classDef io fill:#102a43,stroke:#486581,color:#ffffff
+    classDef compute fill:#d9f5ef,stroke:#087f72,color:#073d38
+    classDef decision fill:#fff1d6,stroke:#b76500,color:#653400
+    classDef error fill:#fee2e2,stroke:#be3636,color:#781616
+    class input,tmp,output io
+    class read,tree,encode compute
+    class fit,check decision
+    class fail error
+```
+
+**Como a rota é escolhida?** O programa multiplica a quantidade de pontos pelo tamanho de cada registro descomprimido. O padrão de `--packed-mib` é 1.024 MiB. Índices, buffers e threads consomem memória adicional. Use `--packed-mib 0` para forçar a rota em disco.
+
+| Onde consultar | Responsabilidade |
+|---|---|
+| [src/main.rs](src/main.rs) | Interpreta argumentos, seleciona a rota, executa o fluxo em disco e confere a saída antes de publicá-la. |
+| [src/fast.rs](src/fast.rs) | Distribui a leitura entre threads, particiona os pontos e grava os nós, a tabela de blocos e a hierarquia COPC. |
+| [benchmark/validate.py](benchmark/validate.py) | Executa verificações adicionais fora do conversor, incluindo a comparação de uma janela espacial com o LAZ original de Barcelona. |
 
 ## Compilar e converter
 
