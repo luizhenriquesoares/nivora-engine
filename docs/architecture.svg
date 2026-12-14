@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="646" viewBox="0 0 1600 646" font-family="Arial, Helvetica, sans-serif">
+<title>Nivora Engine 0.2 · Local conversion</title>
+<desc>The CLI checks the source header, selects a parallel in-memory path or a disk-backed path, then checks the point count and COPC Info record before publishing the file.</desc>
+<rect width="1600" height="646" fill="#ffffff"/>
+<rect x="295" y="24" width="1010" height="598" rx="18" fill="#eff5ff" stroke="#5288dc" stroke-width="2"/>
+<text x="326" y="69" font-size="26" font-weight="bold" fill="#1e56a7">Nivora Engine 0.2  /  Local processing</text>
+<rect x="633" y="99" width="334" height="474" rx="16" stroke="#319867" stroke-width="2.5" stroke-dasharray="10 8" fill="none"/>
+<!-- Flow and arrowheads -->
+<g fill="none" stroke="#27374a" stroke-width="4" stroke-linejoin="round">
+<path d="M259 339 H327 M573 339 H609 V211 H645 M609 339 V457 H645"/>
+<path d="M948 211 H992 V339 H1019 M948 457 H992 V339 M1267 339 H1334"/>
+</g>
+<g fill="#27374a">
+<path d="M319 329l18 10-18 10z M638 201l18 10-18 10z M638 447l18 10-18 10z M1011 329l18 10-18 10z M1326 329l18 10-18 10z"/>
+</g>
+<g stroke-width="2">
+<rect x="18" y="221" width="241" height="236" rx="13" fill="#fff6ec" stroke="#f08b35"/>
+<rect x="337" y="221" width="236" height="236" rx="13" fill="white" stroke="#8ca1b9"/>
+<rect x="656" y="119" width="292" height="203" rx="12" fill="#fff6ec" stroke="#f08b35"/>
+<rect x="656" y="355" width="292" height="203" rx="12" fill="white" stroke="#8ca1b9"/>
+<rect x="1029" y="221" width="238" height="236" rx="13" fill="white" stroke="#8ca1b9"/>
+<rect x="1344" y="221" width="238" height="236" rx="13" fill="#fff6ec" stroke="#f08b35"/>
+</g>
+<!-- Storage, CLI, octree, scratch disk, integrity check and result -->
+<g fill="none" stroke="white" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round">
+<g transform="translate(101 246)">
+<rect width="76" height="76" fill="#759b10" stroke="none"/>
+<path d="M21 12h23l12 12v40H21z M43 12v14h13 M29 36h18 M29 45h18 M29 54h10"/>
+</g>
+<g transform="translate(417 246)">
+<rect width="76" height="76" fill="#ed7500" stroke="none"/>
+<path d="M12 16h52v44H12z M12 27h52 M22 36l8 7-8 7 M38 50h14"/>
+</g>
+<g transform="translate(770 134)">
+<rect width="64" height="64" fill="#ed7500" stroke="none"/>
+<path d="M25 9h14v12H25z M32 21v10 M10 42V31h44v11 M32 31v11 M5 42h11v12H5z M26 42h12v12H26z M48 42h11v12H48z"/>
+</g>
+<g transform="translate(770 370)">
+<rect width="64" height="64" fill="#a634c5" stroke="none"/>
+<ellipse cx="32" cy="16" rx="20" ry="7"/>
+<path d="M12 16v32c0 10 40 10 40 0V16 M12 32c0 10 40 10 40 0"/>
+</g>
+<g transform="translate(1110 246)">
+<rect width="76" height="76" fill="#366ac2" stroke="none"/>
+<path d="M38 10l23 9v17q0 17-23 30-23-13-23-30V19z M26 36l9 9 15-17"/>
+</g>
+<g transform="translate(1425 246)">
+<rect width="76" height="76" fill="#759b10" stroke="none"/>
+<path d="M15 25l23-13 23 13v26L38 64 15 51z M15 25l23 13 23-13 M38 38v26 M27 19l23 12v13"/>
+</g>
+</g>
+<g text-anchor="middle" fill="#17283c" font-weight="bold" font-size="25">
+<text x="139" y="361">1. LAS / LAZ</text>
+<text x="455" y="361">2. Inspect input</text>
+<text x="802" y="230">3A. In memory</text>
+<text x="802" y="466">3B. Disk-backed</text>
+<text x="1148" y="361">4. Verify output</text>
+<text x="1463" y="361">5. COPC</text>
+</g>
+<g text-anchor="middle" fill="#354a62" font-size="23">
+<text x="139" y="400">Local file</text><text x="139" y="431">Point formats 6–8</text>
+<text x="455" y="400">Header and CRS</text><text x="455" y="431">Memory estimate</text>
+<text x="802" y="266">Parallel reads</text><text x="802" y="296">Octree and LAZ encoding</text>
+<text x="802" y="502">Stream to scratch files</text><text x="802" y="532">Build with copc-writer</text>
+<text x="1148" y="400">Point count and</text><text x="1148" y="431">COPC Info record</text>
+<text x="1463" y="400">One indexed file</text><text x="1463" y="431">Ready for queries</text>
+</g>
+</svg>

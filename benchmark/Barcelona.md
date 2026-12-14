@@ -47,10 +47,10 @@ Total CPU time went from 86.23 to 97.59 seconds (+13.2%). This trade-off matters
 
 ## Test conditions and limitations
 
-We used a MacBook Air M4 with 16 GiB of RAM, macOS arm64, a Rust release build, PDAL 2.10.0 and the [Mac-specific PotreeConverter build](../README.md#reference-environment). Each table includes one validated conversion per tool and tile. We ran tools sequentially and repeated the first Nivora tile with the final 100,000-record block size after a 500,000-record pilot. We did not control cache state or randomize run order. Background development activity may have affected timings.
+We used a MacBook Air M4 with 16 GiB of RAM, macOS arm64, a Rust release build, PDAL 2.10.0 and the [Mac-specific PotreeConverter build](../docs/guide.md#reference-environment). Each table includes one validated conversion per tool and tile. We ran tools sequentially and repeated the first Nivora tile with the final 100,000-record block size after a 500,000-record pilot. We did not control cache state or randomize run order. Background development activity may have affected timings.
 
 Inputs came from the SSD. All tools wrote output and working files to the same 2.5 GiB RAM disk. Peak RSS is the largest child process resident set size, excluding the RAM disk and validator. Elapsed time includes process startup and writes through exit, without a forced fsync. CPU time sums user and system time across threads. Validation ran outside the timed interval. MB uses decimal units and MiB uses binary units.
 
 These measurements cover local conversion. For server sizing, repeat the benchmark on Linux with a physical SSD, multiple runs and equal CPU and memory limits. Browser latency, cloud cost and visual quality were outside the scope of this test.
 
-Data source — LiDAR Territorial v3r1 © ICGC 2021–2023, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See the [reproduction instructions](../README.md#reproduce-the-benchmark).
+Data source — LiDAR Territorial v3r1 © ICGC 2021–2023, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See the [reproduction instructions](../docs/guide.md#reproduce-the-benchmark).
