@@ -123,24 +123,51 @@ fn vlr(w: &mut impl Write, user: &str, id: u16, payload: &[u8], extended: bool) 
     w.write_all(payload)?;
     Ok(())
 }
-pub fn convert(input: &Path, out: &Path, h: &las::Header, wkt: &str, limit: usize) -> Result<()> {
+pub fn convert(
+    input: &Path,
+    out: &Path,
+    h: &las::Header,
+    wkt: &str,
+    limit: usize,
+    cache: Option<&crate::checkpoint::Cache>,
+) -> Result<()> {
     let n = u32::try_from(h.number_of_points())?;
     let width = h.point_format().len() as usize;
     let start = std::time::Instant::now();
     let parts = (0..(n as usize).div_ceil(BLOCK))
         .into_par_iter()
         .map(|j| -> std::result::Result<_, String> {
-            let mut r = las::Reader::from_path(input).map_err(|e| e.to_string())?;
             let offset = j * BLOCK;
-            if offset > 0 {
-                r.seek(offset as u64).map_err(|e| e.to_string())?
-            }
-            let mut b = las::PointDataBuilder::new().for_header(r.header()).build();
             let len = (n as usize - offset).min(BLOCK) as u64;
-            if r.fill_points(len, &mut b).map_err(|e| e.to_string())? != len
-                || b.record_len() != width
-            {
-                return Err("short or inconsistent input".into());
+            let name = format!("block-{j}");
+            let saved = cache
+                .map(|c| c.load(&name))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .flatten();
+            let b = if let Some(bytes) = saved {
+                las::PointDataBuilder::new()
+                    .for_header(h)
+                    .build_from_bytes(bytes)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let mut r = las::Reader::from_path(input).map_err(|e| e.to_string())?;
+                if offset > 0 {
+                    r.seek(offset as u64).map_err(|e| e.to_string())?
+                }
+                let mut b = las::PointDataBuilder::new().for_header(r.header()).build();
+                if r.fill_points(len, &mut b).map_err(|e| e.to_string())? != len
+                    || b.record_len() != width
+                {
+                    return Err("short or inconsistent input".into());
+                }
+                if let Some(c) = cache {
+                    c.save(&name, b.raw_bytes()).map_err(|e| e.to_string())?;
+                }
+                b
+            };
+            if b.len() as u64 != len {
+                return Err("wrong checkpoint length".into());
             }
             let mut times = (f64::INFINITY, f64::NEG_INFINITY);
             let mut counts = [0u64; 15];
@@ -275,11 +302,28 @@ pub fn convert(input: &Path, out: &Path, h: &las::Header, wkt: &str, limit: usiz
     let mut pos = ptr + 8;
     let mut total = 0usize;
     // Bound active buffers, serialize chunks in tree order independent of scheduling.
+    let mut index = 0usize;
     for group in nodes.chunks(rayon::current_num_threads().min(10) * 2) {
         let compressed = group
             .par_iter()
-            .map(|node| cloud.compress(node, &zip))
+            .enumerate()
+            .map(|(i, node)| {
+                let Some(c) = cache else {
+                    return cloud.compress(node, &zip);
+                };
+                let name = format!("node-{}", index + i);
+                if let Some(data) = c.load(&name).map_err(|e| e.to_string())? {
+                    return Ok(data);
+                }
+                let data = cloud.compress(node, &zip)?;
+                c.save(&name, &data).map_err(|e| e.to_string())?;
+                Ok(data)
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        index += group.len();
+        if cache.is_some() {
+            eprintln!("checkpoint nodes={index}/{}", nodes.len())
+        }
         for (node, bytes) in group.iter().zip(compressed) {
             let payload = &bytes[8..];
             let count = node.ids.len();

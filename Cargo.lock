@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "nivora"
-version = "0.3.0-dev"
+version = "0.3.0"
 dependencies = [
  "copc-core",
  "copc-writer",

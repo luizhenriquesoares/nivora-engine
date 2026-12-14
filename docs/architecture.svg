@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="646" viewBox="0 0 1600 646" font-family="Arial, Helvetica, sans-serif">
-<title>Nivora Engine 0.2 · Local conversion</title>
+<title>Nivora Engine 0.3 · Local conversion</title>
 <desc>The CLI checks the source header, selects a parallel in-memory path or a disk-backed path, then checks the point count and COPC Info record before publishing the file.</desc>
 <rect width="1600" height="646" fill="#ffffff"/>
 <rect x="295" y="24" width="1010" height="598" rx="18" fill="#eff5ff" stroke="#5288dc" stroke-width="2"/>
-<text x="326" y="69" font-size="26" font-weight="bold" fill="#1e56a7">Nivora Engine 0.2  /  Local processing</text>
+<text x="326" y="69" font-size="26" font-weight="bold" fill="#1e56a7">Nivora Engine 0.3  /  Local processing</text>
 <rect x="633" y="99" width="334" height="474" rx="16" stroke="#319867" stroke-width="2.5" stroke-dasharray="10 8" fill="none"/>
 <!-- Flow and arrowheads -->
 <g fill="none" stroke="#27374a" stroke-width="4" stroke-linejoin="round">

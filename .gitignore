@@ -7,3 +7,8 @@ __pycache__/
 .DS_Store
 .env*
 /serie-nova/
+*.copc.laz.checkpoints/
+*.copc.laz.lock
+*.copc.laz.nivora.json
+.nivora-tmp-*
+.nivora-init-*

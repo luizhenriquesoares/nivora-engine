@@ -1,3 +1,4 @@
+mod checkpoint;
 mod fast;
 mod reuse;
 use copc_core::{LasPointRecord, NeverCancel, StreamingLayout};
@@ -10,7 +11,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--reuse | --plan]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--resume | --reuse | --plan]";
 
 // LAS 1.4 formats 6–8. Read the original bytes because las::Point normalizes
 // class 12 to class 1 and sets overlap, even in extended point formats.
@@ -61,6 +62,7 @@ fn check(path: &Path, n: u64) -> Result<()> {
     Ok(())
 }
 fn run() -> Result<()> {
+    let mut resume = false;
     let (mut plan, mut reuse) = (false, false);
     let mut budget = 1024u64;
     let mut args = env::args().skip(1);
@@ -78,6 +80,11 @@ fn run() -> Result<()> {
         match k.as_str() {
             "--plan" => {
                 plan = true;
+                continue;
+            }
+            "--resume" => {
+                resume = true;
+                reuse = true;
                 continue;
             }
             "--reuse" => {
@@ -159,9 +166,27 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
+    let mut cache = None;
     let job = if reuse {
         let job = reuse::Job::start(&input, &out, crs, size, route)?;
+        if resume
+            && (!out.try_exists()?
+                || out
+                    .with_extension("laz.checkpoints")
+                    .join("manifest.json")
+                    .is_file())
+        {
+            let c = checkpoint::Cache::open(&out, parent, &job.key)?;
+            let pending = c.dir.join("pending.json");
+            if out.try_exists()? && !job.receipt_exists()? && pending.is_file() {
+                job.recover_receipt(&out, &pending, n)?;
+            }
+            cache = Some(c);
+        }
         if job.hit(&out)? {
+            if let Some(c) = &cache {
+                c.finish()
+            }
             check(&out, n)?;
             println!("reused verified output: {n} points");
             return Ok(());
@@ -178,23 +203,53 @@ fn run() -> Result<()> {
     meta.gps_standard_time = h.gps_time_type().is_standard();
     meta.generating_software = Some(concat!("Nivora Engine ", env!("CARGO_PKG_VERSION")).into());
     let temp = tempfile::Builder::new()
-        .prefix(".nivora-")
+        .prefix(".nivora-tmp-")
         .suffix(".copc.laz")
-        .tempfile_in(parent)?
+        .tempfile_in(cache.as_ref().map_or(parent, |c| c.dir.as_path()))?
         .into_temp_path();
     if packed {
-        fast::convert(&input, &temp, h, crs, size as usize)?;
+        fast::convert(&input, &temp, h, crs, size as usize, cache.as_ref())?;
     } else {
         let mut batch = las::PointDataBuilder::new().for_header(h).build();
         let width = batch.record_len();
         let mut i = 0;
+        let mut offset = 0u64;
+        let mut reader_pos = 0u64;
         let records = std::iter::from_fn(|| {
             if i == batch.len() {
-                match reader.fill_points(65536, &mut batch) {
-                    Ok(0) => return None,
-                    Ok(_) => i = 0,
-                    Err(e) => return Some(Err(copc_core::Error::Las(e.to_string()))),
+                if offset == n {
+                    return None;
                 }
+                let len = (n - offset).min(65536);
+                let name = format!("block-{}", offset / 65536);
+                let mut fill = || -> Result<()> {
+                    if let Some(data) = cache.as_ref().map(|c| c.load(&name)).transpose()?.flatten()
+                    {
+                        batch = las::PointDataBuilder::new()
+                            .for_header(reader.header())
+                            .build_from_bytes(data)?;
+                        if batch.len() as u64 != len {
+                            return Err("wrong checkpoint length".into());
+                        }
+                    } else {
+                        if reader_pos != offset {
+                            reader.seek(offset)?
+                        }
+                        if reader.fill_points(len, &mut batch)? != len {
+                            return Err("short input".into());
+                        }
+                        reader_pos = offset + len;
+                        if let Some(c) = &cache {
+                            c.save(&name, batch.raw_bytes())?
+                        }
+                    }
+                    Ok(())
+                };
+                if let Err(e) = fill() {
+                    return Some(Err(copc_core::Error::Las(e.to_string())));
+                }
+                i = 0;
+                offset += len;
             }
             let b = &batch.raw_bytes()[i * width..(i + 1) * width];
             i += 1;
@@ -215,8 +270,20 @@ fn run() -> Result<()> {
     let bytes = fs::metadata(&temp)?.len();
     if let Some(job) = job.as_ref() {
         let receipt = job.prepare(&temp, parent)?;
+        if let Some(c) = &cache {
+            fs::File::open(&temp)?.sync_all()?;
+            let mut pending = tempfile::Builder::new()
+                .prefix(".nivora-tmp-")
+                .tempfile_in(&c.dir)?;
+            std::io::copy(&mut receipt.reopen()?, &mut pending)?;
+            pending.as_file().sync_all()?;
+            pending.persist(c.dir.join("pending.json"))?;
+        }
         temp.persist_noclobber(&out)?;
         job.finish(receipt)?;
+        if let Some(c) = &cache {
+            c.finish()
+        }
     } else {
         temp.persist_noclobber(&out)?;
     }

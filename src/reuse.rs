@@ -25,7 +25,7 @@ fn digest(path: &Path) -> Result<String> {
 pub struct Job {
     _lock: File,
     receipt: PathBuf,
-    key: Value,
+    pub(crate) key: Value,
 }
 impl Job {
     pub fn start(input: &Path, out: &Path, crs: &str, size: u32, route: &str) -> Result<Self> {
@@ -48,6 +48,18 @@ impl Job {
             receipt: sidecar(".nivora.json"),
             key,
         })
+    }
+    pub fn receipt_exists(&self) -> Result<bool> {
+        Ok(self.receipt.try_exists()?)
+    }
+    pub fn recover_receipt(&self, out: &Path, pending: &Path, n: u64) -> Result<()> {
+        let record: Value = serde_json::from_slice(&std::fs::read(pending)?)?;
+        if record["job"] != self.key || record["output_sha256"] != digest(out)? {
+            return Err("pending output mismatch".into());
+        }
+        super::check(out, n)?;
+        std::fs::hard_link(pending, &self.receipt)?;
+        Ok(())
     }
     pub fn hit(&self, out: &Path) -> Result<bool> {
         if !out.try_exists()? {

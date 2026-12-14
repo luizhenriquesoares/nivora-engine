@@ -1,4 +1,4 @@
-# Nivora Engine 0.3.0-dev · User guide
+# Nivora Engine 0.3.0 · User guide
 
 [Back to the project](../README.md)
 
@@ -30,9 +30,30 @@ Use the same WKT and conversion options in both commands. The flags are mutually
 - `--plan` reads metadata and prints JSON without creating output files. The reported record bytes exclude indexes, worker buffers and temporary space. This is a route estimate, not a full data validation or a disk reservation.
 - Use `--reuse` from the first conversion. It takes an advisory lock at `<output>.lock` and creates `<output>.nivora.json` with SHA-256 digests of the input, effective WKT and output. The receipt also identifies the engine version, node size and processing path. Keep both files beside the COPC. A leftover lock file is normal. The OS releases its lock when the process exits.
 - An identical retry reads and hashes both files, checks the output header and skips conversion. Worker count and temporary paths may differ. A competing local job using the same flag fails while the lock is held. Different output paths are independent.
-- Use immutable inputs and a trusted local filesystem. Hashing adds full-file reads. The COPC and receipt are published separately. A crash between those writes can leave an output without a receipt. On missing or mismatched metadata, preserve the existing files and use a new destination. Interrupted conversions restart from scratch.
+- Use immutable inputs and a trusted local filesystem. Hashing adds full-file reads. The COPC and receipt are published separately. A crash between those writes can leave an output without a receipt. On missing or mismatched metadata, preserve the existing files and use a new destination. Use `--resume` from the start to keep partial work.
 
 Run `python benchmark/retries.py` with the benchmark dependencies to test both processing paths.
+
+## Resume an interrupted job
+
+```sh
+target/release/nivora convert /data/430583.laz --wkt benchmark/25831.wkt -o tile.copc.laz --resume
+```
+
+Use `--resume` on **the first run and every retry**. Repeat the command after a process crash. It includes `--reuse` and creates `tile.copc.laz.checkpoints/` beside the destination. With no flags the CLI still performs a single conversion. The plan flag is a separate dry run.
+
+| Stage | What survives interruption |
+|---|---|
+| Input | Both paths reuse verified blocks of decoded point records. |
+| Index | Both paths rebuild the spatial index. |
+| Compression | The in-memory path reuses verified compressed nodes in tree order. The disk-backed writer repeats compression. |
+| Publication | If a process stops after publishing the COPC but before publishing its receipt, the retry checks the pending receipt, output digest and header before restoring the receipt. |
+
+The engine checks a manifest against the input SHA-256, effective WKT hash, version, route and node size. It refuses incompatible retries. Changing thread count is allowed. Each block and node has its own checksum bound to its job and index. Workers sync temporary files before renaming them. Missing or damaged entries are recomputed. On success, the engine removes its checkpoints and retains the receipt and lock file.
+
+**Storage and scope.** Use immutable inputs and a trusted local volume. Reserve room beside the output for the full uncompressed records, compressed nodes and a temporary COPC. Disk mode needs additional scratch capacity. The checkpoint directory contains source data. Keep it private. After a hard kill, orphaned scratch files may need manual cleanup. A damaged manifest requires a fresh destination. Recovery covers process interruption. Power loss, network filesystems and distributed locks have not been tested.
+
+See the [Barcelona recovery tests](../benchmark/Recovery.md) for reproduction steps.
 
 ## Architecture
 
@@ -92,7 +113,7 @@ The memory estimate is **point count × uncompressed record length**. Indices, b
 
 The in-memory path keeps packed LAS records and partitions their indices. A grid of 128 cells per axis selects representative points. Workers feed up to 2,048 records at a time to each compressor. The writer emits nodes in tree order regardless of thread scheduling. This path uses a single hierarchy page and rejects subdivisions beyond level 30.
 
-For disk-backed conversion, allow space in `TMPDIR` for indices and on the destination volume for the output. An abrupt shutdown can leave temporary files behind. Restart interrupted conversions from the beginning.
+For disk-backed conversion, allow space in `TMPDIR` for indices and on the destination volume for the output. An abrupt shutdown can leave temporary files behind. Check free space before retrying.
 
 **Data preservation.** Check input XYZ bounds before conversion. Nivora reads classification and the overlap flag separately and preserves standard Extra Bytes descriptors. Keep the original file for archival use, as custom metadata, dates and individual VLRs or EVLRs may change.
 

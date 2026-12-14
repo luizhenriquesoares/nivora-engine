@@ -2,9 +2,9 @@
 
 A local Rust CLI that converts LAS/LAZ 1.4 files into a single COPC file for spatial queries and progressive 3D viewing.
 
-[v0.3 development build · Planning and safe retries](docs/guide.md#planning-and-retries)
+**v0.3.0** · [Resume interrupted jobs](docs/guide.md#resume-an-interrupted-job) · [4 of 4 Barcelona tiles recovered with identical SHA-256](benchmark/Recovery.md)
 
-## Barcelona benchmark
+## Barcelona benchmark · v0.2
 
 **89,231,518 points in 13.57 seconds** across four original ICGC tiles.
 
@@ -26,9 +26,9 @@ MacBook Air M4 · 16 GiB RAM · SSD input · RAM disk output · One run per tile
 
 ```sh
 cargo build --release --locked
-target/release/nivora convert input.laz -o output.copc.laz
+target/release/nivora convert input.laz -o output.copc.laz --resume
 ```
 
-Supports point formats 6–8. If the input lacks embedded WKT, pass `--wkt crs.wkt` for its coordinate system.
+Run the same command again after an interruption. Supports point formats 6–8. If the input lacks embedded WKT, pass `--wkt crs.wkt` for its coordinate system.
 
 [CLI options and memory usage](docs/guide.md#memory-and-parallelism) · [Reproduce the benchmark](docs/guide.md#reproduce-the-benchmark)
