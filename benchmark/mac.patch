@@ -1,0 +1,248 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 614e9ae..030d4d7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -56,10 +56,8 @@ target_include_directories(PotreeConverter PRIVATE "./Converter/libs")
+ 
+ if (UNIX)
+ 	find_package(Threads REQUIRED)
+-	find_package(TBB REQUIRED)
+ 	
+ 	target_link_libraries(${PROJECT_NAME} Threads::Threads)
+-	target_link_libraries(${PROJECT_NAME} tbb)
+ 
+ 
+ 	#SET(CMAKE_CXX_FLAGS "-pthread -ltbb")
+@@ -108,3 +106,4 @@ add_custom_command(
+ 		${PROJECT_SOURCE_DIR}/README.md
+ 		$<TARGET_FILE_DIR:${PROJECT_NAME}>/README.md)
+ 
++target_compile_options(PotreeConverter PRIVATE -Wno-c++11-narrowing)
+diff --git a/Converter/include/PotreeConverter.h b/Converter/include/PotreeConverter.h
+index 793df94..d258957 100644
+--- a/Converter/include/PotreeConverter.h
++++ b/Converter/include/PotreeConverter.h
+@@ -212,8 +212,8 @@ inline Attributes computeOutputAttributes(vector<Source>& sources, vector<string
+ 	// compute scale and offset from all sources
+ 	{
+ 		mutex mtx;
+-		auto parallel = std::execution::par;
+-		for_each(parallel, sources.begin(), sources.end(), [&mtx, &sources, &scaleMin, &min, &max, requestedAttributes, &fullAttributeList, &acceptedAttributeNames](Source source) {
++		
++		for_each(sources.begin(), sources.end(), [&mtx, &sources, &scaleMin, &min, &max, requestedAttributes, &fullAttributeList, &acceptedAttributeNames](Source source) {
+ 
+ 			auto header = loadLasHeader(source.path);
+ 
+diff --git a/Converter/include/sampler_poisson.h b/Converter/include/sampler_poisson.h
+index 1ff3dca..9f50226 100644
+--- a/Converter/include/sampler_poisson.h
++++ b/Converter/include/sampler_poisson.h
+@@ -185,8 +185,8 @@ struct SamplerPoisson : public Sampler {
+ 
+ 			};
+ 
+-			auto parallel = std::execution::par_unseq;
+-			std::sort(parallel, points.begin(), points.end(), [center](Point a, Point b) -> bool {
++			
++			std::sort(points.begin(), points.end(), [center](Point a, Point b) -> bool {
+ 
+ 				auto ax = a.x - center.x;
+ 				auto ay = a.y - center.y;
+diff --git a/Converter/include/sampler_poisson_average.h b/Converter/include/sampler_poisson_average.h
+index 868f6a9..15f09ce 100644
+--- a/Converter/include/sampler_poisson_average.h
++++ b/Converter/include/sampler_poisson_average.h
+@@ -280,8 +280,8 @@
+ 
+ // 			};
+ 
+-// 			auto parallel = std::execution::par_unseq;
+-// 			std::sort(parallel, points.begin(), points.end(), [center](Point a, Point b) -> bool {
++// 			
++// 			std::sort(points.begin(), points.end(), [center](Point a, Point b) -> bool {
+ 
+ // 				auto ax = a.x - center.x;
+ // 				auto ay = a.y - center.y;
+diff --git a/Converter/modules/unsuck/unsuck.hpp b/Converter/modules/unsuck/unsuck.hpp
+index 43dd642..9f46e47 100644
+--- a/Converter/modules/unsuck/unsuck.hpp
++++ b/Converter/modules/unsuck/unsuck.hpp
+@@ -50,8 +50,8 @@ using i8  =   int8_t;
+ using u8  =  uint8_t;
+ 
+ 
+-#if defined(__linux__)
+-constexpr auto fseek_64_all_platforms = fseeko64;
++#if defined(__APPLE__)
++constexpr auto fseek_64_all_platforms = fseeko;
+ #elif defined(WIN32)
+ constexpr auto fseek_64_all_platforms = _fseeki64;
+ #endif
+diff --git a/Converter/modules/unsuck/unsuck_platform_specific.cpp b/Converter/modules/unsuck/unsuck_platform_specific.cpp
+index 0fc6b14..3f2b4a3 100644
+--- a/Converter/modules/unsuck/unsuck_platform_specific.cpp
++++ b/Converter/modules/unsuck/unsuck_platform_specific.cpp
+@@ -357,4 +357,11 @@ CpuData getCpuData() {
+ }
+ 
+ 
+-#endif
+\ No newline at end of file
++#endif
++#ifdef __APPLE__
++#include <sys/resource.h>
++MemoryData getMemoryData(){MemoryData m; rusage u{}; getrusage(RUSAGE_SELF,&u);m.physical_usedByProcess=m.physical_usedByProcess_max=u.ru_maxrss;m.physical_total=m.virtual_total=17179869184ULL;return m;}
++CpuData getCpuData(){return {0,10};}
++void printMemoryReport(){}
++void launchMemoryChecker(int64_t,double){}
++#endif
+diff --git a/Converter/src/VBuffer.cpp b/Converter/src/VBuffer.cpp
+index 93cc07d..66e69cf 100644
+--- a/Converter/src/VBuffer.cpp
++++ b/Converter/src/VBuffer.cpp
+@@ -6,7 +6,7 @@
+ #ifdef _WIN32
+ 	#define NOMINMAX 
+ 	#include "windows.h"
+-#elif defined(__linux__)
++#elif defined(__APPLE__)
+ 	#include <sys/mman.h>
+ 	#include <unistd.h>
+ #endif
+@@ -19,7 +19,7 @@ shared_ptr<VBuffer> VBuffer::create(i64 size){
+ 	SYSTEM_INFO sysinfo;
+ 	GetSystemInfo(&sysinfo);
+ 	buffer->pageSize = sysinfo.dwPageSize;
+-#elif defined(__linux__)
++#elif defined(__APPLE__)
+ 	buffer->pageSize = sysconf(_SC_PAGESIZE);
+ #endif
+ 	// println("buffer.pageSize: {:L}", buffer.pageSize);
+@@ -32,7 +32,7 @@ shared_ptr<VBuffer> VBuffer::create(i64 size){
+ 
+ #ifdef _WIN32
+ 	ptr = VirtualAlloc(nullptr, virtualCapacity, MEM_RESERVE, PAGE_READWRITE);
+-#elif defined(__linux__)
++#elif defined(__APPLE__)
+ 	ptr = mmap(nullptr, virtualCapacity, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 	if(ptr == MAP_FAILED) ptr = nullptr;
+ #endif
+@@ -58,7 +58,7 @@ void VBuffer::commit(i64 size){
+ 
+ 	if(size > virtualCapacity){
+ 		println("ERROR: VBuffer::commit - requested {} bytes exceeds reserved capacity of {} bytes.", size, virtualCapacity);
+-		__debugbreak();
++		__builtin_trap();
+ 		exit(4314);
+ 	}
+ 
+@@ -73,7 +73,7 @@ void VBuffer::commit(i64 size){
+ 		println("ERROR: VBuffer::commit - failed to commit {} bytes of physical memory.", target);
+ 		exit(4315);
+ 	}
+-#elif defined(__linux__)
++#elif defined(__APPLE__)
+ 	if(mprotect(ptr, target, PROT_READ | PROT_WRITE) != 0){
+ 		println("ERROR: VBuffer::commit - failed to commit {} bytes of physical memory.", target);
+ 		exit(4315);
+@@ -89,7 +89,7 @@ void VBuffer::commit(i64 size){
+ 
+ // 	if(size > virtualCapacity){
+ // 		println("ERROR: VBuffer::commitOrShrink - requested {} bytes exceeds reserved capacity of {} bytes.", size, virtualCapacity);
+-// 		__debugbreak();
++// 		__builtin_trap();
+ // 		exit(4314);
+ // 	}
+ 
+@@ -113,7 +113,7 @@ void VBuffer::commit(i64 size){
+ // 		println("ERROR: VBuffer::commitOrShrink - failed to decommit {} bytes of physical memory.", freeSize);
+ // 		exit(4316);
+ // 	}
+-// #elif defined(__linux__)
++// #elif defined(__APPLE__)
+ // 	// MADV_DONTNEED releases the physical pages back to the OS;
+ // 	// PROT_NONE keeps the address range in the same reserved state as create().
+ // 	if(madvise(ptr + target, freeSize, MADV_DONTNEED) != 0 ||
+@@ -133,7 +133,7 @@ void VBuffer::memcpy(u64 byteOffset, void* source, u64 numBytes){
+ 
+ 	if(requiredSize > comittedCapacity){
+ 		println("ERROR: VBuffer::memcpy - writing {} bytes at offset {} exceeds comitted capacity of {} bytes.", numBytes, byteOffset, comittedCapacity);
+-		__debugbreak();
++		__builtin_trap();
+ 		exit(4317);
+ 	}
+ 
+@@ -146,7 +146,7 @@ void VBuffer::destroy(){
+ 
+ #ifdef _WIN32
+ 	VirtualFree(ptr, 0, MEM_RELEASE);
+-#elif defined(__linux__)
++#elif defined(__APPLE__)
+ 	munmap(ptr, virtualCapacity);
+ #endif
+ 
+diff --git a/Converter/src/Writer.cpp b/Converter/src/Writer.cpp
+index 1acdf8b..888a4d2 100644
+--- a/Converter/src/Writer.cpp
++++ b/Converter/src/Writer.cpp
+@@ -78,7 +78,7 @@ SoA toStructOfArrays(Node* node, Attributes& attributes, VBuffer* target) {
+ 			// min.y = std::numeric_limits<int64_t>::max();
+ 			// min.z = std::numeric_limits<int64_t>::max();
+ 			
+-			// __debugbreak();
++			// __builtin_trap();
+ 		
+ 			// // Compute minimum
+ 			// for (int64_t i = 0; i < numPoints; i++) {
+diff --git a/Converter/src/chunker_countsort_laszip.cpp b/Converter/src/chunker_countsort_laszip.cpp
+index 68d2a5e..1d4ad92 100644
+--- a/Converter/src/chunker_countsort_laszip.cpp
++++ b/Converter/src/chunker_countsort_laszip.cpp
+@@ -293,7 +293,7 @@ namespace chunker_countsort_laszip {
+ 
+ 		// Sanity Check
+ 		bool hasInvalidFiles = false;
+-		for_each(execution::par, sources.begin(), sources.end(), [&](Source& source){
++		for_each(sources.begin(), sources.end(), [&](Source& source){
+ 			laszip_POINTER laszip_reader;
+ 			laszip_header* header;
+ 			laszip_BOOL request_reader = 1;
+@@ -330,8 +330,8 @@ namespace chunker_countsort_laszip {
+ 		int64_t numTotalTasksSubmitted = 0;
+ 		
+ 		for (auto source : sources) {
+-		//auto parallel = std::execution::par;
+-		//for_each(parallel, paths.begin(), paths.end(), [&mtx, &sources](string path) {
++		//
++		//for_each(paths.begin(), paths.end(), [&mtx, &sources](string path) {
+ 
+ 			laszip_POINTER laszip_reader;
+ 			laszip_header* header;
+diff --git a/Converter/src/indexer.cpp b/Converter/src/indexer.cpp
+index 49721f6..e5e5777 100644
+--- a/Converter/src/indexer.cpp
++++ b/Converter/src/indexer.cpp
+@@ -965,7 +965,7 @@ void buildHierarchy(Indexer* indexer, Node* node, shared_ptr<Buffer> points, int
+ 			i64 targetIndex = offsets[index]++;
+ 
+ 			if (targetIndex * bpp >= tmp->comittedCapacity) {
+-				__debugbreak();
++				__builtin_trap();
+ 			}
+ 
+ 			memcpy(tmp->ptr + targetIndex * bpp, points->data_u8 + i * bpp, bpp);
+diff --git a/Converter/src/main.cpp b/Converter/src/main.cpp
+index b781cc9..a0b6963 100644
+--- a/Converter/src/main.cpp
++++ b/Converter/src/main.cpp
+@@ -211,8 +211,8 @@ Curated curateSources(vector<string> paths) {
+ 	sources.reserve(paths.size());
+ 
+ 	mutex mtx;
+-	auto parallel = std::execution::par;
+-	for_each(parallel, paths.begin(), paths.end(), [&mtx, &sources](string path) {
++	
++	for_each(paths.begin(), paths.end(), [&mtx, &sources](string path) {
+ 
+ 		auto header = loadLasHeader(path);
+ 		auto filesize = fs::file_size(path);

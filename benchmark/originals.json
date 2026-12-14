@@ -1,0 +1,26 @@
+{
+  "430583.laz": {
+    "bytes": 333836406,
+    "sha256": "98db1d6272f0a04959794f14fbf4be234b4fe1fe4cfdedcfb9333d9450972591",
+    "points": 22701992,
+    "record_bytes": 42
+  },
+  "430584.laz": {
+    "bytes": 326733414,
+    "sha256": "2d618eb43d31ea90f057ae78865b92213fcd1192e2ffe32d96c88b593c0f0764",
+    "points": 22377481,
+    "record_bytes": 42
+  },
+  "431583.laz": {
+    "bytes": 315354351,
+    "sha256": "d75a969ffd56253683fcb4b3d21da8f8f7c9a1bbc57438c42bd0c2cd3a435179",
+    "points": 21904304,
+    "record_bytes": 42
+  },
+  "431584.laz": {
+    "bytes": 325052133,
+    "sha256": "2a1b0dc941e6b3cc424ff703861e08d8035377e24a018274b870fbfba9b1c36f",
+    "points": 22247741,
+    "record_bytes": 42
+  }
+}

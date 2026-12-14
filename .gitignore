@@ -1,0 +1,9 @@
+/target/
+*.las
+*.laz
+*.bin
+.venv/
+__pycache__/
+.DS_Store
+.env*
+/serie-nova/
