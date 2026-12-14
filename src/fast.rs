@@ -252,7 +252,7 @@ pub fn convert(input: &Path, out: &Path, h: &las::Header, wkt: &str, limit: usiz
     head.header_size = 375;
     head.global_encoding |= 16;
     head.generating_software = [0; 32];
-    let name = b"Nivora Engine 0.2";
+    let name = concat!("Nivora Engine ", env!("CARGO_PKG_VERSION")).as_bytes();
     head.generating_software[..name.len()].copy_from_slice(name);
     head.point_data_record_format = format | 128;
     head.number_of_point_records = 0;

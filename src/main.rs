@@ -1,4 +1,5 @@
 mod fast;
+mod reuse;
 use copc_core::{LasPointRecord, NeverCancel, StreamingLayout};
 use copc_writer::{CopcWriteMetadata, CopcWriterParams, write_streaming_with_cancel};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--reuse | --plan]";
 
 // LAS 1.4 formats 6–8. Read the original bytes because las::Point normalizes
 // class 12 to class 1 and sets overlap, even in extended point formats.
@@ -60,6 +61,7 @@ fn check(path: &Path, n: u64) -> Result<()> {
     Ok(())
 }
 fn run() -> Result<()> {
+    let (mut plan, mut reuse) = (false, false);
     let mut budget = 1024u64;
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
@@ -73,6 +75,17 @@ fn run() -> Result<()> {
     let input = PathBuf::from(args.next().ok_or(HELP)?);
     let (mut output, mut wkt, mut spill, mut size) = (None, None, None, 100000u32);
     while let Some(k) = args.next() {
+        match k.as_str() {
+            "--plan" => {
+                plan = true;
+                continue;
+            }
+            "--reuse" => {
+                reuse = true;
+                continue;
+            }
+            _ => (),
+        }
         let v = args.next().ok_or(HELP)?;
         match k.as_str() {
             "--output" | "-o" => output = Some(PathBuf::from(v)),
@@ -90,7 +103,10 @@ fn run() -> Result<()> {
     if size == 0 || !out.to_string_lossy().ends_with(".copc.laz") {
         return Err(HELP.into());
     }
-    if out.try_exists()? {
+    if plan && reuse {
+        return Err(HELP.into());
+    }
+    if !plan && !reuse && out.try_exists()? {
         return Err("destination already exists".into());
     }
     let parent = out
@@ -129,23 +145,44 @@ fn run() -> Result<()> {
     if !crs.contains('[') || !crs.ends_with(']') || crs.contains('\0') {
         return Err("invalid WKT".into());
     }
+    let record_bytes = n
+        .checked_mul(fmt.len() as u64)
+        .ok_or("record size overflow")?;
+    let packed = record_bytes <= budget.saturating_mul(1048576)
+        && n <= u32::MAX as u64
+        && h.version() == las::Version::new(1, 4);
+    let route = if packed { "memory" } else { "disk" };
+    if plan {
+        println!(
+            "{}",
+            serde_json::json!({"engine":env!("CARGO_PKG_VERSION"),"points":n,"record_bytes":record_bytes,"packed_budget_mib":budget,"route":route,"node_size":size,"threads":rayon::current_num_threads()})
+        );
+        return Ok(());
+    }
+    let job = if reuse {
+        let job = reuse::Job::start(&input, &out, crs, size, route)?;
+        if job.hit(&out)? {
+            check(&out, n)?;
+            println!("reused verified output: {n} points");
+            return Ok(());
+        }
+        Some(job)
+    } else {
+        None
+    };
     meta.wkt_crs = Some(crs.to_owned());
     meta.scale = Some((t.x.scale, t.y.scale, t.z.scale));
     meta.offset = Some((t.x.offset, t.y.offset, t.z.offset));
     meta.file_source_id = h.file_source_id();
     meta.guid = h.guid().to_bytes_le();
     meta.gps_standard_time = h.gps_time_type().is_standard();
-    meta.generating_software = Some("Nivora Engine 0.2".into());
+    meta.generating_software = Some(concat!("Nivora Engine ", env!("CARGO_PKG_VERSION")).into());
     let temp = tempfile::Builder::new()
         .prefix(".nivora-")
         .suffix(".copc.laz")
         .tempfile_in(parent)?
         .into_temp_path();
-    if n.checked_mul(fmt.len() as u64)
-        .is_some_and(|v| v <= budget.saturating_mul(1048576))
-        && n <= u32::MAX as u64
-        && h.version() == las::Version::new(1, 4)
-    {
+    if packed {
         fast::convert(&input, &temp, h, crs, size as usize)?;
     } else {
         let mut batch = las::PointDataBuilder::new().for_header(h).build();
@@ -176,7 +213,13 @@ fn run() -> Result<()> {
     }
     check(&temp, n)?;
     let bytes = fs::metadata(&temp)?.len();
-    temp.persist_noclobber(&out)?;
+    if let Some(job) = job.as_ref() {
+        let receipt = job.prepare(&temp, parent)?;
+        temp.persist_noclobber(&out)?;
+        job.finish(receipt)?;
+    } else {
+        temp.persist_noclobber(&out)?;
+    }
     println!(
         "{n} points, {bytes} bytes, {:.3} s",
         start.elapsed().as_secs_f64()

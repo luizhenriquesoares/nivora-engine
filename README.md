@@ -2,6 +2,8 @@
 
 A local Rust CLI that converts LAS/LAZ 1.4 files into a single COPC file for spatial queries and progressive 3D viewing.
 
+[v0.3 development build · Planning and safe retries](docs/guide.md#planning-and-retries)
+
 ## Barcelona benchmark
 
 **89,231,518 points in 13.57 seconds** across four original ICGC tiles.

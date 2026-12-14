@@ -1,4 +1,4 @@
-# Nivora Engine 0.2 · User guide
+# Nivora Engine 0.3.0-dev · User guide
 
 [Back to the project](../README.md)
 
@@ -17,6 +17,22 @@ target/release/nivora convert /data/430583.laz \
 **Check the coordinate reference system before converting.** The example uses ETRS89 / UTM zone 31N (EPSG:25831) for the Barcelona tiles. Nivora preserves coordinates without reprojection. Embedded WKT takes precedence. If the file contains only GeoTIFF keys, supply the matching WKT with `--wkt`. The CLI performs a basic syntax check.
 
 Choose a new output path ending in `.copc.laz`. Nivora will refuse to overwrite an existing file.
+
+## Planning and retries
+
+```sh
+target/release/nivora convert input.laz -o tile.copc.laz --plan
+target/release/nivora convert input.laz -o tile.copc.laz --reuse
+```
+
+Use the same WKT and conversion options in both commands. The flags are mutually exclusive.
+
+- `--plan` reads metadata and prints JSON without creating output files. The reported record bytes exclude indexes, worker buffers and temporary space. This is a route estimate, not a full data validation or a disk reservation.
+- Use `--reuse` from the first conversion. It takes an advisory lock at `<output>.lock` and creates `<output>.nivora.json` with SHA-256 digests of the input, effective WKT and output. The receipt also identifies the engine version, node size and processing path. Keep both files beside the COPC. A leftover lock file is normal. The OS releases its lock when the process exits.
+- An identical retry reads and hashes both files, checks the output header and skips conversion. Worker count and temporary paths may differ. A competing local job using the same flag fails while the lock is held. Different output paths are independent.
+- Use immutable inputs and a trusted local filesystem. Hashing adds full-file reads. The COPC and receipt are published separately. A crash between those writes can leave an output without a receipt. On missing or mismatched metadata, preserve the existing files and use a new destination. Interrupted conversions restart from scratch.
+
+Run `python benchmark/retries.py` with the benchmark dependencies to test both processing paths.
 
 ## Architecture
 
