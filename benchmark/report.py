@@ -24,24 +24,30 @@ for t in tools:
 print(points,size,totals)
 Path('summary.json').write_text(json.dumps(totals,indent=2))
 def fmt(x,n=2):
-    return f'{x:,.{n}f}'.replace(',','X').replace('.',',').replace('X','.')
-def pct(a,b,key):return fmt((1-totals[a][key]/totals[b][key])*100,1)
+    return f'{x:,.{n}f}'
+
+def change(new,old):
+    return f'{(new/old-1)*100:+.1f}%'
+
 names=dict(Nivora='Nivora · COPC',PDAL='PDAL · COPC',Potree='PotreeConverter · 2.0')
-s=f"""# Nivora Engine 0.2 | Barcelona
+current=totals['Nivora']
+s=f"""# Nivora Engine 0.2 | Barcelona benchmark
 
-**{fmt(points,0)} pontos em quatro folhas completas** · {fmt(size/1e6)} MB de LAZ · EPSG 25831 · 14 de dezembro de 2026
+**{fmt(points,0)} points across four full tiles** · {fmt(size/1e6)} MB of LAZ · EPSG:25831 · December 14, 2026
 
-A v0.2 processou as quatro folhas em **{fmt(totals['Nivora']['seconds'])} s**. O tempo caiu {pct('Nivora','Potree','seconds')}% frente ao PotreeConverter e {pct('Nivora','PDAL','seconds')}% frente ao PDAL. O pico de RSS da série ficou {pct('Nivora','Potree','rss_mib')}% abaixo do PotreeConverter. A comparação direta para quem precisa entregar COPC é com o PDAL. O PotreeConverter produz uma octree própria sem compressão nesta configuração.
+Nivora converted the four tiles in **{fmt(current['seconds'])} seconds**. Elapsed time changed by {change(current['seconds'],totals['Potree']['seconds'])} relative to PotreeConverter and {change(current['seconds'],totals['PDAL']['seconds'])} relative to PDAL. Peak RSS changed by {change(current['rss_mib'],totals['Potree']['rss_mib'])} relative to PotreeConverter.
 
-| Conversor e saída | Tempo total (s) | CPU total (s) | Pico RSS (MiB) | Saída (MB) | Milhões de pts/s |
+PDAL is the direct comparison for COPC output. PotreeConverter produced its own uncompressed octree in this test.
+
+| Converter and output | Elapsed (s) | Total CPU (s) | Peak RSS (MiB) | Output (MB) | Million points/s |
 |---|---:|---:|---:|---:|---:|
 """
 for t,x in totals.items():
     s+=f"| {names[t]} | {fmt(x['seconds'])} | {fmt(x['cpu_s'])} | {fmt(x['rss_mib'],1)} | {fmt(x['output_bytes']/1e6)} | {fmt(x['million_pts_s'],3)} |\n"
 s+="""
-## Tempo de parede por folha
+## Elapsed time by tile
 
-| LAZ | Pontos | Nivora (s) | PDAL (s) | PotreeConverter (s) |
+| LAZ | Points | Nivora (s) | PDAL (s) | PotreeConverter (s) |
 |---|---:|---:|---:|---:|
 """
 for f,m in src.items():
@@ -51,35 +57,38 @@ assert len(old)==4
 prev=sum(r['seconds'] for r in old)
 peak=max(r['rss_mib'] for r in old)
 s+=f"""
-## Evolução do motor
+## Changes since v0.1
 
-A v0.1 levou {fmt(prev)} s e atingiu {fmt(peak,1)} MiB na sessão anterior com os mesmos originais. A v0.2 usou {fmt(100*(1-totals['Nivora']['seconds']/prev),1)}% menos tempo e {fmt(100*(1-totals['Nivora']['rss_mib']/peak),1)}% menos memória de pico. O tempo acumulado de CPU passou de {fmt(sum(r['cpu_s'] for r in old))} s para {fmt(totals['Nivora']['cpu_s'])} s (+{fmt((totals['Nivora']['cpu_s']/sum(r['cpu_s'] for r in old)-1)*100,1)}%). Esse aumento pode importar quando o preço depende de CPU consumida. Trata-se de uma comparação histórica. As duas versões usam compressão paralela, mas a v0.2 também lê os registros em paralelo e evita expandir e gravar em disco cada ponto antes da indexação.
+In an earlier session, v0.1 took {fmt(prev)} seconds and reached {fmt(peak,1)} MiB on the same inputs. Relative to that baseline, elapsed time changed by {change(current['seconds'],prev)} and peak RSS by {change(current['rss_mib'],peak)}.
 
-## Memória e validação espacial
+Total CPU time went from {fmt(sum(r['cpu_s'] for r in old))} to {fmt(current['cpu_s'])} seconds ({change(current['cpu_s'],sum(r['cpu_s'] for r in old))}). This trade-off matters for services billed by CPU usage. Both versions compress in parallel. The v0.2 in-memory path also reads records in parallel and avoids expanding each point and staging it on disk before indexing.
 
-| Folha | Nivora (MiB) | PDAL (MiB) | Potree (MiB) | Registros idênticos na janela |
+## Peak memory and spatial validation
+
+| Tile | Nivora (MiB) | PDAL (MiB) | Potree (MiB) | Matching records in query window |
 |---|---:|---:|---:|---:|
 """
 for f in src:
     group={r['tool']:r for r in rows if r['file']==f}
     s+='| '+f+' | '+' | '.join(fmt(group[t]['rss_mib'],1) for t in tools)+' | '+fmt(group['Nivora']['validation']['matching_window_points'],0)+' |\n'
 s+="""
-## O que foi verificado
+## Validation
 
-- As quatro entradas foram identificadas por SHA-256. Cada ferramenta recebeu os arquivos originais inteiros, sem recorte, interpolação ou regravação.
-- As 12 saídas passaram nos testes de contagem, referência espacial e histograma completo das classes. Na Nivora, a leitura dos bytes LAS 1.4 mantém a classe 12 independente do bit de sobreposição.
-- Os oito COPC foram lidos integralmente com laspy e também consultados no nível zero via CopcReader. Os limites XYZ coincidiram. As somas de bytes por atributo coincidiram para RGB, NIR, intensidade e Distance após normalizar Distance para float64. Essa checagem agregada não prova identidade ponto a ponto. Para cada COPC da Nivora, uma consulta espacial de 100 × 100 m no centro da folha também foi comparada com uma varredura independente do LAZ. Os registros completos de 42 bytes foram ordenados e conferidos byte a byte.
-- No Potree, verificamos os metadados, o tamanho dos registros e a cobertura dos intervalos físicos únicos da hierarquia. Não comparamos todos os atributos com os COPC.
-- Em teste separado com três nuvens sintéticas de 70.001 pontos, os formatos 6, 7 e 8 passaram na comparação de todos os bytes dos registros após ordenação por X.
+- The runner verified all four original files against their SHA-256 checksums. Each tool processed the full inputs without cropping, interpolation or rewriting.
+- All twelve outputs matched the source point count, coordinate reference system and classification histogram. Nivora reads class 12 independently of the overlap bit.
+- We read all eight COPC outputs with laspy and queried level zero with CopcReader. XYZ bounds matched. Byte sums matched for RGB, NIR, intensity and Distance after converting Distance to float64. Aggregate checks alone cannot establish point-by-point equality.
+- For each Nivora COPC, we queried a 100 × 100 m window at the center of the tile. We sorted the full 42-byte records and compared them byte for byte with an independent scan of the original LAZ.
+- For Potree, we checked metadata, record size and coverage of unique physical ranges in the hierarchy. We did not compare every attribute against the COPC files.
+- A separate test used three synthetic clouds of 70,001 points each. All record bytes matched after sorting by X for point formats 6, 7 and 8.
 
-## Como interpretar
+## Test conditions and limitations
 
-MacBook Air M4, 16 GiB, macOS arm64, Rust release, PDAL 2.10.0, PotreeConverter com adaptação para macOS descrita no README. Uma conversão válida por par de folha e ferramenta, em série. A primeira folha da Nivora foi repetida com a configuração final após o piloto de 500 mil registros por bloco. Somente a versão com blocos de 100 mil entra na tabela. Cache sem controle e ordem não aleatória. Não são réplicas estatísticas. A carga normal do Mac, incluindo atividade de desenvolvimento, pode afetar os tempos.
+We used a MacBook Air M4 with 16 GiB of RAM, macOS arm64, a Rust release build, PDAL 2.10.0 and the [Mac-specific PotreeConverter build](../README.md#reference-environment). Each table includes one validated conversion per tool and tile. We ran tools sequentially and repeated the first Nivora tile with the final 100,000-record block size after a 500,000-record pilot. We did not control cache state or randomize run order. Background development activity may have affected timings.
 
-Leitura no SSD, saídas e arquivos de trabalho no mesmo disco virtual de 2,5 GiB em RAM. O pico é o maior RSS de um processo filho, sem somar o disco virtual ou o validador. O tempo de parede inclui inicialização e escrita até o encerramento, sem fsync forçado. CPU soma os tempos de usuário e sistema em todas as threads. A validação ficou fora do cronômetro. MB decimais e MiB binários.
+Inputs came from the SSD. All tools wrote output and working files to the same 2.5 GiB RAM disk. Peak RSS is the largest child process resident set size, excluding the RAM disk and validator. Elapsed time includes process startup and writes through exit, without a forced fsync. CPU time sums user and system time across threads. Validation ran outside the timed interval. MB uses decimal units and MiB uses binary units.
 
-A medição cobre processamento local. Para dimensionar um servidor, repita em Linux com SSD real, várias rodadas e os mesmos limites de CPU e memória. O resultado não mede latência no navegador, custo de nuvem ou qualidade visual.
+These measurements cover local conversion. For server sizing, repeat the benchmark on Linux with a physical SSD, multiple runs and equal CPU and memory limits. Browser latency, cloud cost and visual quality were outside the scope of this test.
 
-Fonte dos dados — LiDAR Territorial v3r1 © ICGC 2021–2023, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Detalhes de reprodução no README.
+Data source — LiDAR Territorial v3r1 © ICGC 2021–2023, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See the [reproduction instructions](../README.md#reproduce-the-benchmark).
 """
 Path('Barcelona.md').write_text(s)
