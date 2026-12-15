@@ -1,10 +1,9 @@
 [package]
 name = "nivora"
-version = "0.3.0"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
-copc-writer = { version = "=0.10.0", features = ["parallel"] }
 copc-core = "=0.10.0"
 las = { version = "=0.10.0", features = ["laz"] }
 tempfile = "3"
@@ -12,3 +11,13 @@ laz = "=0.12.2"
 rayon = "1"
 sha2 = "0.10"
 serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[patch.crates-io]
+laz = { path = "vendor/laz" }
+
+[dev-dependencies]
+byteorder = "1"

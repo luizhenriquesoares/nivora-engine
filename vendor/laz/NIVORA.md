@@ -1,0 +1,1 @@
+Derived from the crates.io laz 0.12.2 distribution under Apache-2.0. Original notices and license retained. Nivora modified src/models.rs and src/decoders.rs to cache arithmetic intervals, and src/encoders.rs and src/compressors.rs to skip unnecessary table construction. No LAZ format change.

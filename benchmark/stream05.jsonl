@@ -1,0 +1,8 @@
+{"tile": "430583.laz", "route": "disk", "wall": 3.356257999999798, "rss_mib": 306.578125, "sha256": "396bdec136b7850e590494d1c2d2cf346e9e9b23f4ad16c05b8097d1fb713d0e", "bytes": 354484961}
+{"tile": "430583.laz", "route": "memory", "wall": 2.3328098750007484, "rss_mib": 1197.484375, "sha256": "396bdec136b7850e590494d1c2d2cf346e9e9b23f4ad16c05b8097d1fb713d0e", "bytes": 354484961}
+{"tile": "430584.laz", "route": "disk", "wall": 2.9286477090008702, "rss_mib": 287.6875, "sha256": "945651a05ba627bcd05b5de013153372a159bf15ce5ffb68c9ef942983ed73d7", "bytes": 347351280}
+{"tile": "430584.laz", "route": "memory", "wall": 2.461060957999507, "rss_mib": 1170.734375, "sha256": "945651a05ba627bcd05b5de013153372a159bf15ce5ffb68c9ef942983ed73d7", "bytes": 347351280}
+{"tile": "431583.laz", "route": "disk", "wall": 3.479296957999395, "rss_mib": 296.484375, "sha256": "f30456ba5d4fa0357f0f9ded9e9c639c27aee66b55041268d1f7ca188660b6e3", "bytes": 335778478}
+{"tile": "431583.laz", "route": "memory", "wall": 2.4634161249996396, "rss_mib": 1135.234375, "sha256": "f30456ba5d4fa0357f0f9ded9e9c639c27aee66b55041268d1f7ca188660b6e3", "bytes": 335778478}
+{"tile": "431584.laz", "route": "disk", "wall": 3.361630833000163, "rss_mib": 254.453125, "sha256": "6c683a808790f8d6d8e29abd291ae4afd75e7bf49a0d0b3e9a4c743e3a91f630", "bytes": 346157352}
+{"tile": "431584.laz", "route": "memory", "wall": 2.421332292000443, "rss_mib": 1177.84375, "sha256": "6c683a808790f8d6d8e29abd291ae4afd75e7bf49a0d0b3e9a4c743e3a91f630", "bytes": 346157352}

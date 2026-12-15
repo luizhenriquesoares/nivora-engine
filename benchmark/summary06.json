@@ -1,0 +1,37 @@
+{
+  "replay_pilot": {
+    "tiles": 246,
+    "input_bytes": 80020124364,
+    "points": 5488202071,
+    "wall_seconds": 755.7944760000009,
+    "peak_worker_mib": 1206.46875,
+    "median_tile_seconds": 3.1038103335004052,
+    "counted_output_bytes": 85111932572,
+    "million_points_sec": 7.26150063975857
+  },
+  "replay_release": {
+    "tiles": 4,
+    "input_bytes": 1300976304,
+    "points": 89231518,
+    "wall_seconds": 13.265580332999889,
+    "peak_worker_mib": 1201.078125,
+    "median_tile_seconds": 3.3059244164996926,
+    "counted_output_bytes": 1383772071,
+    "million_points_sec": 6.726544618483428
+  },
+  "compact_release": {
+    "wall_seconds": 58.8579340410015,
+    "peak_worker_mib": 683.109375,
+    "raw_scratch_lower_bound": 951205500,
+    "compact_peak_scratch": 23587594,
+    "min_peak_saving_pct": 97.52024205074508,
+    "min_per_tile_saving_pct": 97.46965435473555
+  },
+  "interruption": {
+    "points": 1200000,
+    "nodes_reused": 2,
+    "bad_nodes": 1,
+    "sha256": "e68cad81058837549dcd9dc64f4c1111db374c39f598b2b43423b62f8d93330f",
+    "identical": true
+  }
+}

@@ -84,21 +84,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "copc-writer"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7887fd772f20374fdd1de7ce9eb82a7cec54628c2babdcbdba168d00a5b0a3d"
-dependencies = [
- "byteorder",
- "copc-core",
- "las",
- "laz",
- "memmap2",
- "rayon",
- "tempfile",
-]
-
-[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -290,8 +275,6 @@ dependencies = [
 [[package]]
 name = "laz"
 version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4913af39d4e471d749fbcec0d726c5d4fc6f97cac851a62ff7a84300a7a7579"
 dependencies = [
  "byteorder",
  "num-traits",
@@ -322,20 +305,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "nivora"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
+ "byteorder",
  "copc-core",
- "copc-writer",
  "las",
  "laz",
  "rayon",

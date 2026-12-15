@@ -1,0 +1,2 @@
+d59c52843b7aad29b1b5f13d7c4df664d9969b8fd9706b09206ae7253793c7ec  replay-pilot-macos-arm64
+7092df3a192fa41a50fc3b9f664d0ae1cfae704d8a08053875cb6101de3145e6  target/release/nivora

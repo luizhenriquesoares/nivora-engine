@@ -1,8 +1,8 @@
 mod checkpoint;
 mod fast;
+mod layered;
+mod replay;
 mod reuse;
-use copc_core::{LasPointRecord, NeverCancel, StreamingLayout};
-use copc_writer::{CopcWriteMetadata, CopcWriterParams, write_streaming_with_cancel};
 use std::{
     env, fs,
     io::{Read, Seek, SeekFrom},
@@ -11,40 +11,8 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--resume | --reuse | --plan]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--compact] [--ram-mib 1228] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact]";
 
-// LAS 1.4 formats 6–8. Read the original bytes because las::Point normalizes
-// class 12 to class 1 and sets overlap, even in extended point formats.
-fn decode(b: &[u8], t: &las::Vector<las::Transform>, base: usize) -> LasPointRecord {
-    let word = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-    let coord = |i: usize| i32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-    LasPointRecord {
-        x: t.x.direct(coord(0)),
-        y: t.y.direct(coord(4)),
-        z: t.z.direct(coord(8)),
-        intensity: word(12),
-        return_number: b[14] & 15,
-        number_of_returns: b[14] >> 4,
-        synthetic: b[15] & 1 != 0,
-        key_point: b[15] & 2 != 0,
-        withheld: b[15] & 4 != 0,
-        overlap: b[15] & 8 != 0,
-        scan_channel: (b[15] >> 4) & 3,
-        scan_direction_flag: b[15] & 64 != 0,
-        edge_of_flight_line: b[15] & 128 != 0,
-        classification: b[16],
-        user_data: b[17],
-        scan_angle: (word(18) as i16) as f32 * 0.006,
-        point_source_id: word(20),
-        gps_time: f64::from_le_bytes(b[22..30].try_into().unwrap()),
-        red: if base >= 36 { word(30) } else { 0 },
-        green: if base >= 36 { word(32) } else { 0 },
-        blue: if base >= 36 { word(34) } else { 0 },
-        nir: if base == 38 { word(36) } else { 0 },
-        extra_bytes: b[base..].to_vec(),
-        ..Default::default()
-    }
-}
 fn check(path: &Path, n: u64) -> Result<()> {
     let mut f = fs::File::open(path)?;
     f.seek(SeekFrom::Start(247))?;
@@ -65,19 +33,31 @@ fn run() -> Result<()> {
     let mut resume = false;
     let (mut plan, mut reuse) = (false, false);
     let mut budget = 1024u64;
+    let mut ram = None::<u64>;
+    let mut threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(256);
+    let mut compact = false;
     let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("convert") => (),
+    let action = args.next();
+    let replay = action.as_deref() == Some("replay");
+    match action.as_deref() {
+        Some("convert" | "replay") => (),
         Some("--help" | "-h") => {
             println!("{HELP}");
             return Ok(());
         }
         _ => return Err(HELP.into()),
     }
+    let mut shift = 0.0f64;
     let input = PathBuf::from(args.next().ok_or(HELP)?);
     let (mut output, mut wkt, mut spill, mut size) = (None, None, None, 100000u32);
     while let Some(k) = args.next() {
         match k.as_str() {
+            "--compact" => {
+                compact = true;
+                continue;
+            }
             "--plan" => {
                 plan = true;
                 continue;
@@ -96,24 +76,31 @@ fn run() -> Result<()> {
         let v = args.next().ok_or(HELP)?;
         match k.as_str() {
             "--output" | "-o" => output = Some(PathBuf::from(v)),
+            "--shift-x" if replay => shift = v.parse()?,
             "--packed-mib" => budget = v.parse()?,
-            "--threads" => rayon::ThreadPoolBuilder::new()
-                .num_threads(v.parse()?)
-                .build_global()?,
+            "--threads" => threads = v.parse()?,
+            "--ram-mib" => ram = Some(v.parse()?),
             "--wkt" => wkt = Some(fs::read_to_string(v)?),
             "--spill-dir" => spill = Some(PathBuf::from(v)),
             "--node-size" => size = v.parse()?,
             _ => return Err(HELP.into()),
         }
     }
-    let out = output.ok_or(HELP)?;
+    if replay && (output.is_some() || reuse || plan || !shift.is_finite() || shift.abs() > 1e7) {
+        return Err(HELP.into());
+    }
+    let out = if replay {
+        PathBuf::from("discard.copc.laz")
+    } else {
+        output.ok_or(HELP)?
+    };
     if size == 0 || !out.to_string_lossy().ends_with(".copc.laz") {
         return Err(HELP.into());
     }
     if plan && reuse {
         return Err(HELP.into());
     }
-    if !plan && !reuse && out.try_exists()? {
+    if !replay && !plan && !reuse && out.try_exists()? {
         return Err("destination already exists".into());
     }
     let parent = out
@@ -121,23 +108,22 @@ fn run() -> Result<()> {
         .filter(|x| !x.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let start = Instant::now();
-    let mut reader = las::Reader::from_path(&input)?;
+    // A compact run can revisit any source block after the first pass.
+    let original = fs::metadata(&input)?;
+    let reader = las::Reader::from_path(&input)?;
     let h = reader.header();
     let n = h.number_of_points();
     if n == 0 {
         return Err("empty cloud".into());
     }
     let fmt = h.point_format();
-    if !fmt.is_extended || fmt.has_waveform {
+    if h.version() != las::Version::new(1, 4) || !fmt.is_extended || fmt.has_waveform {
         return Err("requires LAS 1.4 point format 6, 7 or 8".into());
     }
     let base = (fmt.len() - fmt.extra_bytes) as usize;
     if !matches!(base, 30 | 36 | 38) {
         return Err("unsupported record width".into());
     }
-    let layout = StreamingLayout::from_las_header(h);
-    let t = *h.transforms();
-    let mut meta = CopcWriteMetadata::default();
     let embedded = h
         .all_vlrs()
         .find(|v| v.user_id == "LASF_Projection" && v.record_id == 2112)
@@ -155,14 +141,62 @@ fn run() -> Result<()> {
     let record_bytes = n
         .checked_mul(fmt.len() as u64)
         .ok_or("record size overflow")?;
-    let packed = record_bytes <= budget.saturating_mul(1048576)
+    if threads == 0 || threads > 256 {
+        return Err("threads must be 1..256".into());
+    }
+    if let Some(mib) = ram {
+        if mib < 512 {
+            return Err("minimum RAM hint is 512 MiB".into());
+        }
+        let block_mib = (fmt.len() as u64 * 100000).div_ceil(1048576);
+        let node_mib = (fmt.len() as u64 * size as u64).div_ceil(1048576);
+        let per_lane = 16 + block_mib + node_mib;
+        threads = threads.min(((mib - 320) / per_lane).max(1) as usize);
+        budget = budget.min((mib - 128).saturating_mul(4) / 5);
+        if record_bytes > budget.saturating_mul(1048576) {
+            compact = true;
+        }
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global()?;
+    let packed = !compact
+        && record_bytes <= budget.saturating_mul(1048576)
         && n <= u32::MAX as u64
         && h.version() == las::Version::new(1, 4);
-    let route = if packed { "memory" } else { "disk" };
+    if !packed && (fmt.len() as u64 * size as u64 > 64 * 1024 * 1024 || fmt.len() > 1024) {
+        return Err("disk mode requires records <= 1024 bytes and nodes <= 64 MiB".into());
+    }
+    let route = if packed {
+        "memory"
+    } else if compact {
+        "compact"
+    } else {
+        "disk"
+    };
     if plan {
         println!(
             "{}",
-            serde_json::json!({"engine":env!("CARGO_PKG_VERSION"),"points":n,"record_bytes":record_bytes,"packed_budget_mib":budget,"route":route,"node_size":size,"threads":rayon::current_num_threads()})
+            serde_json::json!({"global_index_bits":64,"subtree_record_budget":fast::SUBTREE,"engine":env!("CARGO_PKG_VERSION"),"points":n,"record_bytes":record_bytes,"packed_budget_mib":budget,"route":route,"node_size":size,"threads":rayon::current_num_threads()})
+        );
+        return Ok(());
+    }
+    if replay {
+        let mut sink = replay::Counter::default();
+        fast::convert(
+            &input,
+            &mut sink,
+            h,
+            crs,
+            size as usize,
+            None,
+            (!packed).then(|| spill.as_deref().unwrap_or(parent)),
+            shift,
+            compact,
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({"points":n,"output_bytes":sink.len,"shift_x":shift,"route":route})
         );
         return Ok(());
     }
@@ -195,76 +229,28 @@ fn run() -> Result<()> {
     } else {
         None
     };
-    meta.wkt_crs = Some(crs.to_owned());
-    meta.scale = Some((t.x.scale, t.y.scale, t.z.scale));
-    meta.offset = Some((t.x.offset, t.y.offset, t.z.offset));
-    meta.file_source_id = h.file_source_id();
-    meta.guid = h.guid().to_bytes_le();
-    meta.gps_standard_time = h.gps_time_type().is_standard();
-    meta.generating_software = Some(concat!("Nivora Engine ", env!("CARGO_PKG_VERSION")).into());
     let temp = tempfile::Builder::new()
         .prefix(".nivora-tmp-")
         .suffix(".copc.laz")
         .tempfile_in(cache.as_ref().map_or(parent, |c| c.dir.as_path()))?
         .into_temp_path();
-    if packed {
-        fast::convert(&input, &temp, h, crs, size as usize, cache.as_ref())?;
-    } else {
-        let mut batch = las::PointDataBuilder::new().for_header(h).build();
-        let width = batch.record_len();
-        let mut i = 0;
-        let mut offset = 0u64;
-        let mut reader_pos = 0u64;
-        let records = std::iter::from_fn(|| {
-            if i == batch.len() {
-                if offset == n {
-                    return None;
-                }
-                let len = (n - offset).min(65536);
-                let name = format!("block-{}", offset / 65536);
-                let mut fill = || -> Result<()> {
-                    if let Some(data) = cache.as_ref().map(|c| c.load(&name)).transpose()?.flatten()
-                    {
-                        batch = las::PointDataBuilder::new()
-                            .for_header(reader.header())
-                            .build_from_bytes(data)?;
-                        if batch.len() as u64 != len {
-                            return Err("wrong checkpoint length".into());
-                        }
-                    } else {
-                        if reader_pos != offset {
-                            reader.seek(offset)?
-                        }
-                        if reader.fill_points(len, &mut batch)? != len {
-                            return Err("short input".into());
-                        }
-                        reader_pos = offset + len;
-                        if let Some(c) = &cache {
-                            c.save(&name, batch.raw_bytes())?
-                        }
-                    }
-                    Ok(())
-                };
-                if let Err(e) = fill() {
-                    return Some(Err(copc_core::Error::Las(e.to_string())));
-                }
-                i = 0;
-                offset += len;
-            }
-            let b = &batch.raw_bytes()[i * width..(i + 1) * width];
-            i += 1;
-            Some(Ok(decode(b, &t, base)))
-        });
-        let work = tempfile::tempdir_in(spill.as_deref().unwrap_or(parent))?;
-        write_streaming_with_cancel(
-            &temp,
-            layout,
-            records,
-            &CopcWriterParams::new(size),
-            &meta,
-            work.path(),
-            &NeverCancel,
-        )?;
+    let disk = (!packed).then(|| spill.as_deref().unwrap_or(parent));
+    fast::convert(
+        &input,
+        fs::File::create(&temp)?,
+        h,
+        crs,
+        size as usize,
+        cache.as_ref(),
+        disk,
+        0.,
+        compact,
+    )?;
+    if compact {
+        let current = fs::metadata(&input)?;
+        if original.len() != current.len() || original.modified()? != current.modified()? {
+            return Err("input changed during compact conversion".into());
+        }
     }
     check(&temp, n)?;
     let bytes = fs::metadata(&temp)?.len();
@@ -299,41 +285,6 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("nivora: {e}");
             ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn class_and_overlap_are_independent() {
-        for flags in [0u8, 8, 255] {
-            for class in [1u8, 12, 95, 255] {
-                let mut b = [0; 42];
-                b[15] = flags;
-                b[16] = class;
-                b[36..].copy_from_slice(&[0x34, 0x12, 42, 0, 0, 0]);
-                let r = decode(&b, &Default::default(), 38);
-                assert_eq!(r.classification, class);
-                assert_eq!(r.overlap, flags & 8 != 0);
-                assert_eq!(r.scan_channel, (flags >> 4) & 3);
-                assert_eq!(r.nir, 0x1234);
-                assert_eq!(r.extra_bytes, [42, 0, 0, 0]);
-            }
-        }
-    }
-    #[test]
-    fn extended_formats() {
-        let mut b = [0; 38];
-        b[14] = 0x42;
-        b[18..20].copy_from_slice(&(-1000i16).to_le_bytes());
-        b[30] = 42;
-        for base in [30, 36, 38] {
-            let p = decode(&b[..base], &Default::default(), base);
-            assert_eq!((p.return_number, p.number_of_returns), (2, 4));
-            assert_eq!(p.scan_angle, -6.0);
-            assert_eq!(p.red, if base == 30 { 0 } else { 42 });
         }
     }
 }

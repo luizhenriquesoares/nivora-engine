@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as d:
             assert len(b)==n and c.header.parse_crs().to_epsg()==25831
             assert b.array[np.argsort(b.X)].tobytes()==a.points.array.tobytes()
         assert subprocess.run(cmd,capture_output=True).returncode!=0
-        for mode,options in [('single',['--threads','1']),('spill',['--packed-mib','0'])]:
+        for mode,options in [('single',['--threads','1']),('spill',['--packed-mib','0']),('compact',['--compact'])]:
             other=d/f'{mode}-{fmt}.copc.laz'
             subprocess.run([exe,'convert',src,'-o',other,'--node-size','10000',*options],check=True)
             with laspy.CopcReader.open(other) as c:
