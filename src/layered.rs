@@ -1,6 +1,9 @@
 //! Read independent LASzip v3 chunks directly into final packed records.
 //! Specialize format 8 + four extra bytes. Other layouts use las::Reader.
 use crate::Result;
+
+// Keep each layer hot while retaining the per-point scanner channel.
+const LAYER_BATCH: usize = 256;
 use laz::{LazVlrBuilder, las::v3::*, laszip::ChunkTable, record::LayeredFieldDecompressor};
 use std::{
     fs::File,
@@ -82,12 +85,18 @@ fn decode<R: Read + Seek>(src: &mut R, out: &mut [u8]) -> Result<()> {
     rgb.read_layers(src)?;
     nir.read_layers(src)?;
     extra.read_layers(src)?;
-    for p in out[42..].chunks_exact_mut(42) {
-        let mut ctx = 0;
-        LayeredFieldDecompressor::<R>::decompress_field_with(&mut xyz, &mut p[..30], &mut ctx)?;
-        LayeredFieldDecompressor::<R>::decompress_field_with(&mut rgb, &mut p[30..36], &mut ctx)?;
-        LayeredFieldDecompressor::<R>::decompress_field_with(&mut nir, &mut p[36..38], &mut ctx)?;
-        LayeredFieldDecompressor::<R>::decompress_field_with(&mut extra, &mut p[38..], &mut ctx)?;
+    for block in out[42..].chunks_mut(42 * LAYER_BATCH) {
+        let mut contexts = [0usize; LAYER_BATCH];
+        for (p, ctx) in block.chunks_exact_mut(42).zip(&mut contexts) {
+            LayeredFieldDecompressor::<R>::decompress_field_with(&mut xyz, &mut p[..30], ctx)?;
+        }
+        for (p, ctx) in block.chunks_exact_mut(42).zip(&mut contexts) {
+            LayeredFieldDecompressor::<R>::decompress_field_with(&mut rgb, &mut p[30..36], ctx)?;
+        }
+        for (p, ctx) in block.chunks_exact_mut(42).zip(&mut contexts) {
+            LayeredFieldDecompressor::<R>::decompress_field_with(&mut nir, &mut p[36..38], ctx)?;
+            LayeredFieldDecompressor::<R>::decompress_field_with(&mut extra, &mut p[38..], ctx)?;
+        }
     }
     Ok(())
 }
@@ -108,12 +117,20 @@ pub fn encode<'a>(mut points: impl ExactSizeIterator<Item = &'a [u8]>) -> std::i
     rgb.init_first_point(&mut out, &first[30..36], &mut ctx)?;
     nir.init_first_point(&mut out, &first[36..38], &mut ctx)?;
     extra.init_first_point(&mut out, &first[38..], &mut ctx)?;
-    for p in points {
-        let mut ctx = 0;
-        LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut xyz, &p[..30], &mut ctx)?;
-        LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut rgb, &p[30..36], &mut ctx)?;
-        LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut nir, &p[36..38], &mut ctx)?;
-        LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut extra, &p[38..], &mut ctx)?;
+    let mut batch = Vec::with_capacity(LAYER_BATCH);
+    while points.len() > 0 {
+        batch.clear();
+        batch.extend(points.by_ref().take(LAYER_BATCH).map(|p| (p, 0usize)));
+        for (p, ctx) in &mut batch {
+            LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut xyz, &p[..30], ctx)?;
+        }
+        for (p, ctx) in &mut batch {
+            LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut rgb, &p[30..36], ctx)?;
+        }
+        for (p, ctx) in &mut batch {
+            LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut nir, &p[36..38], ctx)?;
+            LayeredFieldCompressor::<Vec<u8>>::compress_field_with(&mut extra, &p[38..], ctx)?;
+        }
     }
     out.extend_from_slice(&(n as u32).to_le_bytes());
     xyz.write_layers_sizes(&mut out)?;

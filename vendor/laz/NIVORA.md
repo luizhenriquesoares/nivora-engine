@@ -1,1 +1,3 @@
 Derived from the crates.io laz 0.12.2 distribution under Apache-2.0. Original notices and license retained. Nivora modified src/models.rs and src/decoders.rs to cache arithmetic intervals, and src/encoders.rs and src/compressors.rs to skip unnecessary table construction. No LAZ format change.
+
+Version 0.6.1 adds a dominant-zero shortcut, explicit leading-zero counts for residual widths, uniform model initialization, and an inlined symbol encoder. The scanner channels in src/las/point6.rs initialize on demand. The streaming median in src/las/utils.rs uses ordered insertion without unchecked array access.

@@ -6,14 +6,14 @@ mod codec {
     #[test]
     fn exact_intervals() {
         for size in [2, 8, 9, 16, 17, 33, 64, 128, 256, 516, 2048] {
-            for mode in 0..3 {
+            for mode in 0..4 {
                 let mut model = models::ArithmeticModel::new(size as u32, false, &[]);
                 if mode == 1 {
                     model.update_cycle = size as u32;
                     model.symbol_count.fill(2);
                     model.update();
-                } else if mode == 2 {
-                    model.symbol_count[size / 3] += 8000;
+                } else if mode >= 2 {
+                    model.symbol_count[if mode == 3 { 0 } else { size / 3 }] += 8000;
                     model.update_cycle = 8000;
                     model.update();
                 }

@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as work, open(sys.argv[2],'x') as log:
         if status:raise RuntimeError(msg)
         with out.open('rb') as f:
             h=bytearray(f.read(375))
-            assert h[58:90]==b'Nivora Engine 0.6.0'.ljust(32,b'\0')
+            assert h[58:90].rstrip(b'\0') in (b'Nivora Engine 0.6.0', b'Nivora Engine 0.6.1')
             digest=hashlib.sha256(h)
             h[74:77]=b'5.0'
             check=hashlib.sha256(h)

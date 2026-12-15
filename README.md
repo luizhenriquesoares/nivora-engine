@@ -1,4 +1,4 @@
-# Nivora Engine · v0.6 experimental
+# Nivora Engine · v0.6.1 experimental
 
 Local Rust conversion from LAS/LAZ 1.4 to one COPC. Compact mode stores compressed point references in temporary partitions and reopens source blocks as needed.
 
@@ -8,7 +8,7 @@ target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1228 --plan
 target/release/nivora convert input.laz -o result.copc.laz --compact --resume
 ```
 
-[Route selection, storage and recovery](docs/guide.md) · [Measured results](benchmark/summary06.json)
+[Route selection, storage and recovery](docs/guide.md) · [Performance report](benchmark/perf061/Report.md)
 
 ```mermaid
 flowchart LR
@@ -41,18 +41,17 @@ Peak logical scratch fell from a lower bound of 951.21 MB for raw partitions to 
 
 A separate test killed a compact conversion, damaged one checkpoint and resumed with a different thread count. The recovered COPC matched the clean file byte for byte.
 
-## Barcelona benchmark · v0.6.0
+## Barcelona benchmark · v0.6.1
 
-**89,231,518 points in 9.825 seconds** (median) across four original ICGC tiles.
+**89,231,518 points in 8.121 seconds** across four ICGC tiles. Median elapsed time fell 6.56% compared with v0.4.1 on the same machine.
 
 | Converter | Output format | Elapsed | Peak RSS | Output size |
 |---|---|---:|---:|---:|
-| **Nivora v0.6.0 · in-memory** | **COPC** | **9.825 s** | **1,201.13 MiB** | **1.38 GB** |
+| **Nivora v0.6.1 · in-memory** | **COPC** | **8.121 s** | **1,170.23 MiB** | **1.38 GB** |
+| Nivora v0.4.1 · in-memory | COPC | 8.690 s | 1,199.78 MiB | 1.38 GB |
 | PDAL 2.10 | COPC | 96.68 s | 2,069 MiB | 1.50 GB |
 | PotreeConverter | Uncompressed Potree 2 | 37.33 s | 2,393 MiB | 3.84 GB |
 
-MacBook Air M4 · 16 GiB RAM · SSD input · 2 GiB RAM disk output for Nivora · 10 threads for Nivora.
+MacBook Air M4 · 16 GiB RAM · SSD input · 4 GiB RAM disk for Nivora output · 10 threads.
 
-Nivora reports the median of [three consecutive batches](benchmark/batches06.jsonl) (9.609 s, 9.825 s, 10.840 s) and the highest process RSS across all 12 conversions. RSS excludes the RAM disk and OS file cache. The [test script](benchmark/batches06.py) verified the four final COPC files against the compact-mode SHA-256 hashes after timing.
-
-PDAL and PotreeConverter figures come from [earlier single runs per tile](benchmark/Barcelona.md).
+Each Nivora result uses four batches with idle sleep disabled and a native profile-guided build. RSS is the highest converter process peak, excluding the RAM disk and OS file cache. All 32 files passed SHA-256 verification after normalizing the producer field. [Method and results](benchmark/perf061/Report.md) · [Earlier PDAL and PotreeConverter runs](benchmark/Barcelona.md)

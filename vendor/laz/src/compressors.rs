@@ -157,20 +157,9 @@ impl IntegerCompressor {
         let m_bit = &mut self.m_bits[context as usize];
         let mut c = corr;
         //===== start of "writeCorrector ==============================================*/
-        let mut c1: u32;
-
-        // find the tightest interval [ - (2^k - 1)  ...  + (2^k) ] that contains c
-
-        self.k = 0;
-
-        // do this by checking the absolute value of c (adjusted for the case that c is 2^k)
-        c1 = if c <= 0 { c.wrapping_neg() } else { c - 1 } as u32;
-
-        // this loop could be replaced with more efficient code
-        while c1 != 0 {
-            c1 >>= 1;
-            self.k += 1;
-        }
+        // A single leading-zero count gives the exact width, including i32::MIN.
+        let magnitude = if c <= 0 { c.wrapping_neg() } else { c - 1 } as u32;
+        self.k = u32::BITS - magnitude.leading_zeros();
 
         // the number k is between 0 and corr_bits and describes the interval the corrector
         encoder.encode_symbol(m_bit, self.k)?;
@@ -205,7 +194,7 @@ impl IntegerCompressor {
                         // figure out how many lower bits there are
                         let k1 = self.k - self.bits_high;
                         // c1 represents the lowest k-bits_high+1 bits
-                        c1 = (c & ((1u32 << k1) - 1u32) as i32) as u32;
+                        let c1 = (c & ((1u32 << k1) - 1u32) as i32) as u32;
                         // c represents the highest bits_high bits
                         c >>= k1 as i32;
                         // compress the higher bits using a context table

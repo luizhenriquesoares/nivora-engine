@@ -452,73 +452,50 @@ pub fn convert(
     let mut total = 0u64;
     let mut base = 0usize;
     let mut emit = |cloud: &Cloud, nodes: &[Node]| -> Result<()> {
-        // Schedule by estimated work, commit by canonical tree position.
-        let mut index = 0;
-        let weights: Vec<_> = nodes.iter().map(|n| n.ids.len()).collect();
-        let ends = plan(&weights, width, rayon::current_num_threads());
-        for end in ends {
-            let group = &nodes[index..end];
-            let mut order: Vec<usize> = (0..group.len()).collect();
-            order.sort_unstable_by_key(|&i| std::cmp::Reverse(group[i].ids.len()));
-            let cursor = std::sync::atomic::AtomicUsize::new(0);
-            let workers = rayon::current_num_threads().min(group.len());
-            let encode = |i: usize| -> std::result::Result<Vec<u8>, String> {
-                let node = &group[i];
-                let Some(c) = cache else {
-                    return cloud.compress(node, &zip);
-                };
-                let name = format!("node-{}", base + index + i);
-                if let Some(data) = c.load(&name).map_err(|e| e.to_string())? {
-                    return Ok(data);
-                }
-                let data = cloud.compress(node, &zip)?;
-                c.save(&name, &data).map_err(|e| e.to_string())?;
-                Ok(data)
+        let origin = base;
+        let zip_ref = &zip;
+        let encode = |i: usize| -> std::result::Result<Vec<u8>, String> {
+            let node = &nodes[i];
+            let Some(c) = cache else {
+                return cloud.compress(node, zip_ref);
             };
-            let lanes = (0..workers)
-                .into_par_iter()
-                .map(|_| {
-                    let mut chunks = Vec::new();
-                    while let Some(&i) =
-                        order.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    {
-                        chunks.push((i, encode(i)?));
-                    }
-                    Ok(chunks)
-                })
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            let mut compressed = vec![Vec::new(); group.len()];
-            for (i, bytes) in lanes.into_iter().flatten() {
-                compressed[i] = bytes
+            let name = format!("node-{}", origin + i);
+            if let Some(data) = c.load(&name).map_err(|e| e.to_string())? {
+                return Ok(data);
             }
-            index += group.len();
+            let data = cloud.compress(node, zip_ref)?;
+            c.save(&name, &data).map_err(|e| e.to_string())?;
+            Ok(data)
+        };
+        let budget = rayon::current_num_threads().min(12) * 7 * 1024 * 1024 / width;
+        ordered(nodes, budget, encode, |index, bytes| {
+            let node = &nodes[index];
             if cache.is_some() {
                 if disk.is_some() {
-                    eprintln!("checkpoint cached_nodes={}", base + index)
+                    eprintln!("checkpoint cached_nodes={}", origin + index + 1)
                 } else {
-                    eprintln!("checkpoint nodes={index}/{}", nodes.len())
+                    eprintln!("checkpoint nodes={}/{}", index + 1, nodes.len())
                 }
             }
-            for (node, bytes) in group.iter().zip(compressed) {
-                let payload = &bytes[8..];
-                let count = node.ids.len();
-                let entry = Entry {
-                    key: node.key,
-                    offset: pos,
-                    byte_size: payload.len().try_into()?,
-                    point_count: count.try_into()?,
-                };
-                let mut buf = [0; 32];
-                entry.write_le(&mut buf)?;
-                entries.extend_from_slice(&buf);
-                w.write_all(payload)?;
-                table.push(ChunkTableEntry {
-                    point_count: count as u64,
-                    byte_count: payload.len() as u64,
-                });
-                (pos, total) = advance(pos, total, payload.len(), count)?;
-            }
-        }
+            let payload = &bytes[8..];
+            let count = node.ids.len();
+            let entry = Entry {
+                key: node.key,
+                offset: pos,
+                byte_size: payload.len().try_into()?,
+                point_count: count.try_into()?,
+            };
+            let mut buf = [0; 32];
+            entry.write_le(&mut buf)?;
+            entries.extend_from_slice(&buf);
+            w.write_all(payload)?;
+            table.push(ChunkTableEntry {
+                point_count: count as u64,
+                byte_count: payload.len() as u64,
+            });
+            (pos, total) = advance(pos, total, payload.len(), count)?;
+            Ok(())
+        })?;
         base += nodes.len();
         Ok(())
     };
@@ -617,77 +594,41 @@ pub fn convert(
     Ok(())
 }
 
-// Shortest path on the sequence of COPC node boundaries. An edge represents
-// one bounded reorder window. Model its cost by list-scheduling the largest
-// nodes first on identical lanes, plus per-node setup and a barrier penalty.
-// This optimizes the model, not the actual OS scheduling or the LAZ codec.
-fn plan(sizes: &[usize], width: usize, threads: usize) -> Vec<usize> {
-    let lanes = threads.clamp(1, 32);
-    let budget = (lanes.min(12) * 6 * 1024 * 1024) / width;
-    let mut scores = vec![u64::MAX; sizes.len() + 1];
-    let mut next = vec![0; sizes.len()];
-    scores[sizes.len()] = 0;
-    let mut sorted = Vec::new();
-    let mut load = vec![0u64; lanes];
-    for start in (0..sizes.len()).rev() {
-        let mut points = 0;
-        sorted.clear();
-        for end in start..(start + (lanes * 10).min(96)).min(sizes.len()) {
-            points += sizes[end];
-            if points > budget && end > start {
-                break;
-            }
-            let at = sorted.partition_point(|&n| n > sizes[end]);
-            sorted.insert(at, sizes[end]);
-            load.fill(0);
-            for &n in &sorted {
-                let slot = load.iter_mut().min().unwrap();
-                *slot += n as u64 + 512;
-            }
-            let score = load.iter().max().unwrap() + 2048 + scores[end + 1];
-            if score <= scores[start] {
-                scores[start] = score;
-                next[start] = end + 1
-            }
-        }
-    }
-    let mut i = 0;
-    let mut ends = Vec::new();
-    while i < sizes.len() {
-        i = next[i];
-        ends.push(i)
-    }
-    ends
-}
-
-#[cfg(test)]
-mod tests {
-    use super::plan;
-    #[test]
-    fn windows_cover_every_node_and_bound_reordering() {
-        for threads in [1, 2, 6, 10, 32] {
-            for sizes in [
-                vec![],
-                vec![5_000_000],
-                vec![100; 300],
-                (1..200).map(|i| (i * 7919) % 100000 + 1).collect(),
-            ] {
-                let mut start = 0;
-                for end in plan(&sizes, 42, threads) {
-                    assert!(end > start && end <= sizes.len());
-                    assert!(
-                        end == start + 1
-                            || sizes[start..end].iter().sum::<usize>() * 42
-                                <= threads.min(12) * 8 * 1024 * 1024
-                    );
-                    start = end;
+// A single writer drains slots in tree order while Rayon compresses later nodes.
+// Do not wait for the slowest lane of an entire batch before feeding new work.
+fn ordered(
+    nodes: &[Node],
+    budget: usize,
+    encode: impl Fn(usize) -> std::result::Result<Vec<u8>, String> + Sync,
+    mut write: impl FnMut(usize, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let encode = &encode;
+    rayon::in_place_scope_fifo(|scope| -> Result<()> {
+        let mut pending = std::collections::VecDeque::new();
+        let mut used = 0;
+        let mut next = 0;
+        for (i, node) in nodes.iter().enumerate() {
+            while next < nodes.len() && pending.len() < 128 {
+                let j = next;
+                let weight = nodes[j].ids.len();
+                if !pending.is_empty() && used + weight > budget {
+                    break;
                 }
-                assert_eq!(start, sizes.len());
+                used += weight;
+                next += 1;
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                pending.push_back(rx);
+                scope.spawn_fifo(move |_| {
+                    let _ = tx.send(encode(j));
+                });
             }
+            let bytes = pending.pop_front().unwrap().recv()??;
+            write(i, bytes)?;
+            used -= node.ids.len();
         }
-    }
+        Ok(())
+    })
 }
-
 fn release_unused() {
     #[cfg(target_os = "macos")]
     {
@@ -732,4 +673,56 @@ fn large_stream_accounting() {
     assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), offset);
     assert!(advance(u64::MAX, 0, 1, 1).is_err());
     assert!(advance(0, u64::MAX, 1, 1).is_err());
+}
+
+#[test]
+fn ordered_writes_survive_out_of_order_completion() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let nodes: Vec<_> = (0..300)
+        .map(|i| Node {
+            key: VoxelKey::root(),
+            ids: vec![0; if i == 155 { 30 } else { 1 }],
+        })
+        .collect();
+    let live = AtomicUsize::new(0);
+    let mut committed = 0;
+    ordered(
+        &nodes,
+        12,
+        |i| {
+            let n = live.fetch_add(nodes[i].ids.len(), Ordering::SeqCst) + nodes[i].ids.len();
+            assert!(n <= 12 || (i == 155 && n == 30));
+            if i % 7 == 0 {
+                std::thread::yield_now()
+            }
+            Ok(i.to_le_bytes().to_vec())
+        },
+        |i, bytes| {
+            assert_eq!(i, committed);
+            assert_eq!(bytes, i.to_le_bytes());
+            live.fetch_sub(nodes[i].ids.len(), Ordering::SeqCst);
+            committed += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(committed, nodes.len());
+    let mut written = 0;
+    assert!(
+        ordered(
+            &nodes,
+            12,
+            |i| if i == 5 {
+                Err("interrupted".to_owned())
+            } else {
+                Ok(vec![])
+            },
+            |_, _| {
+                written += 1;
+                Ok(())
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(written, 5);
+    Ok(())
 }

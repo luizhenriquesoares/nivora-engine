@@ -9,7 +9,7 @@ from pyproj import CRS
 exe=Path(__file__).resolve().parents[1]/'target/release/nivora'
 with tempfile.TemporaryDirectory() as work:
     root=Path(work)
-    for count in (50000,100001,510001):
+    for count in (255,256,257,50000,100001,510001):
         h=laspy.LasHeader(version='1.4',point_format=8)
         h.add_crs(CRS.from_epsg(25831))
         h.add_extra_dim(laspy.ExtraBytesParams(name='Distance',type=np.int32))
@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as work:
         a.X=i
         a.Y=(i*173)%17000
         a.Z=i%317
-        a.scanner_channel=(i//1024)%4
+        a.scanner_channel=(i//(7 if count<50000 else 1024))%4
         a.gps_time=1000+i*0.25
         a.return_number=np.ones(count,dtype=np.uint8)
         a.number_of_returns=np.ones(count,dtype=np.uint8)

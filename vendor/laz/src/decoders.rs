@@ -157,7 +157,14 @@ impl<T: Read> ArithmeticDecoder<T> {
         let mut x;
         let mut y = self.length;
         //this was a null ptr check
-        if !model.decoder_table.is_empty() {
+        // Skip division and table access when symbol zero owns most of the interval.
+        let unit = self.length >> DM_LENGTH_SHIFT;
+        let zero = model.distribution[1];
+        if zero >= 16384 && self.value < unit * zero {
+            sym = 0;
+            x = 0;
+            y = unit * zero;
+        } else if !model.decoder_table.is_empty() {
             // use table look-up for faster decoding
             self.length >>= DM_LENGTH_SHIFT;
             if self.length == 0 {

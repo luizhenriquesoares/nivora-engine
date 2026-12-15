@@ -487,8 +487,6 @@ pub mod v3 {
     }
 
     struct Point6DecompressionContext {
-        unused: bool,
-
         last_point: Point6,
         last_intensities: [u16; 8],
         last_x_diff_median5: [StreamingMedian<i32>; 12],
@@ -504,7 +502,6 @@ pub mod v3 {
     impl Point6DecompressionContext {
         fn from_last_point(point: &Point6) -> Self {
             let mut me = Self {
-                unused: false,
                 last_point: *point,
                 last_intensities: [point.intensity; 8],
                 last_x_diff_median5: [StreamingMedian::<i32>::new(); 12],
@@ -652,31 +649,27 @@ pub mod v3 {
         is_requested: Point6FieldFlags,
 
         current_context: usize,
-        contexts: [Point6DecompressionContext; 4],
+        contexts: [Option<Point6DecompressionContext>; 4],
     }
 
     impl Default for LasPoint6Decompressor {
         fn default() -> Self {
-            let p = Point6::default();
             Self {
                 decoders: Point6Decoders::default(),
                 layers_sizes: Default::default(),
                 should_decompress: Point6FieldFlags::default(),
                 is_requested: Point6FieldFlags::default(),
                 current_context: 0,
-                contexts: [
-                    Point6DecompressionContext::from_last_point(&p),
-                    Point6DecompressionContext::from_last_point(&p),
-                    Point6DecompressionContext::from_last_point(&p),
-                    Point6DecompressionContext::from_last_point(&p),
-                ],
+                contexts: Default::default(),
             }
         }
     }
 
     impl LasPoint6Decompressor {
         fn read_gps_time(&mut self) -> std::io::Result<()> {
-            let the_context = &mut self.contexts[self.current_context];
+            let the_context = self.contexts[self.current_context]
+                .as_mut()
+                .expect("active scanner channel");
 
             let mut multi: i32;
             if the_context.gps_sequences.last_gps_diffs[the_context.gps_sequences.last] == 0 {
@@ -895,14 +888,14 @@ pub mod v3 {
             context: &mut usize,
         ) -> std::io::Result<()> {
             for context in &mut self.contexts {
-                context.unused = true;
+                *context = None;
             }
             let point = read_and_unpack::<_, Point6>(src, first_point)?;
             self.current_context = point.scanner_channel() as usize;
             *context = self.current_context;
 
-            debug_assert!(self.contexts[*context].unused);
-            self.contexts[*context] = Point6DecompressionContext::from_last_point(&point);
+            debug_assert!(self.contexts[*context].is_none());
+            self.contexts[*context] = Some(Point6DecompressionContext::from_last_point(&point));
             Ok(())
         }
 
@@ -912,7 +905,9 @@ pub mod v3 {
             context: &mut usize,
         ) -> std::io::Result<()> {
             let changed_values = {
-                let the_context = &mut self.contexts[self.current_context];
+                let the_context = self.contexts[self.current_context]
+                    .as_mut()
+                    .expect("active scanner channel");
                 let last_point = &mut the_context.last_point;
 
                 let lpr = compute_last_point_return(last_point);
@@ -925,15 +920,22 @@ pub mod v3 {
             // Scanner channel changed
             if is_nth_bit_set!(changed_values, 6) {
                 let diff = self.decoders.channel_returns_xy.decode_symbol(
-                    &mut self.contexts[self.current_context].models.scanner_channel,
+                    &mut self.contexts[self.current_context]
+                        .as_mut()
+                        .expect("active scanner channel")
+                        .models
+                        .scanner_channel,
                 )?;
                 let scanner_channel = (self.current_context + diff as usize + 1) % 4; // TODO: num_context const ?
 
-                if self.contexts[scanner_channel as usize].unused {
+                if self.contexts[scanner_channel as usize].is_none() {
                     self.contexts[scanner_channel as usize] =
-                        Point6DecompressionContext::from_last_point(
-                            &self.contexts[self.current_context].last_point,
-                        );
+                        Some(Point6DecompressionContext::from_last_point(
+                            &self.contexts[self.current_context]
+                                .as_mut()
+                                .expect("active scanner channel")
+                                .last_point,
+                        ));
                 }
 
                 // Switch context to current channel
@@ -941,10 +943,14 @@ pub mod v3 {
                 *context = self.current_context;
 
                 self.contexts[self.current_context]
+                    .as_mut()
+                    .expect("active scanner channel")
                     .last_point
                     .set_scanner_channel(scanner_channel as u8);
                 assert_eq!(
                     self.contexts[self.current_context]
+                        .as_mut()
+                        .expect("active scanner channel")
                         .last_point
                         .scanner_channel(),
                     scanner_channel as u8
@@ -958,7 +964,9 @@ pub mod v3 {
             // Introduce a scope because we borrow &mut self
             // and later self.read_gps(also needs to borrow mut self
             {
-                let the_context = &mut self.contexts[self.current_context];
+                let the_context = self.contexts[self.current_context]
+                    .as_mut()
+                    .expect("active scanner channel");
                 let last_point = &mut the_context.last_point;
                 //last_point.set_scanner_channel(self.current_context as u8);
 
@@ -1128,12 +1136,21 @@ pub mod v3 {
 
             if self.should_decompress.gps_time && gps_time_changed {
                 self.read_gps_time()?;
-                let gps_context = &self.contexts[self.current_context].gps_sequences;
-                self.contexts[self.current_context].last_point.gps_time =
-                    gps_context.last_gps_times[gps_context.last].gps_time();
+                let gps_context = &self.contexts[self.current_context]
+                    .as_mut()
+                    .expect("active scanner channel")
+                    .gps_sequences;
+                self.contexts[self.current_context]
+                    .as_mut()
+                    .expect("active scanner channel")
+                    .last_point
+                    .gps_time = gps_context.last_gps_times[gps_context.last].gps_time();
             }
 
-            let last_point = &mut self.contexts[self.current_context].last_point;
+            let last_point = &mut self.contexts[self.current_context]
+                .as_mut()
+                .expect("active scanner channel")
+                .last_point;
             last_point.gps_time_change = gps_time_changed;
             last_point.pack_into(current_point);
             Ok(())
@@ -1283,7 +1300,6 @@ pub mod v3 {
     }
 
     struct Point6CompressionContext {
-        unused: bool,
         models: Point6Models,
         compressors: Point6Compressors,
         gps_sequences: GpsTimeSequences,
@@ -1296,7 +1312,6 @@ pub mod v3 {
     impl Default for Point6CompressionContext {
         fn default() -> Self {
             Self {
-                unused: true,
                 models: Point6Models::default(),
                 compressors: Point6Compressors::default(),
                 gps_sequences: GpsTimeSequences::default(),
@@ -1311,7 +1326,6 @@ pub mod v3 {
     impl Point6CompressionContext {
         fn init_from_last(&mut self, last: &Point6) {
             self.gps_sequences = GpsTimeSequences::from_point(last);
-            self.unused = false;
             self.last_z = [last.z; 8];
             self.last_intensities = [last.intensity; 8];
         }
@@ -1322,7 +1336,7 @@ pub mod v3 {
         has_changed: Point6FieldFlags,
 
         current_context: usize,
-        contexts: [Point6CompressionContext; 4],
+        contexts: [Option<Point6CompressionContext>; 4],
         last_values: [Point6; 4],
     }
 
@@ -1332,12 +1346,7 @@ pub mod v3 {
                 encoders: Point6Encoders::default(),
                 has_changed: Point6FieldFlags::default_for_compression(),
                 current_context: 0,
-                contexts: [
-                    Point6CompressionContext::default(),
-                    Point6CompressionContext::default(),
-                    Point6CompressionContext::default(),
-                    Point6CompressionContext::default(),
-                ],
+                contexts: Default::default(),
                 last_values: [
                     Point6::default(),
                     Point6::default(),
@@ -1350,7 +1359,9 @@ pub mod v3 {
 
     impl LasPoint6Compressor {
         fn compress_gps_time(&mut self, gps_time: GpsTime) -> std::io::Result<()> {
-            let the_context = &mut self.contexts[self.current_context];
+            let the_context = self.contexts[self.current_context]
+                .as_mut()
+                .expect("active scanner channel");
             if the_context.gps_sequences.last_gps_diffs[the_context.gps_sequences.last] == 0 {
                 // if the last integer difference was zero
                 // calculate the difference between the two doubles as an integer
@@ -1613,7 +1624,7 @@ pub mod v3 {
             context: &mut usize,
         ) -> std::io::Result<()> {
             for context in &mut self.contexts {
-                context.unused = true;
+                *context = None;
             }
             dst.write_all(first_point)?;
 
@@ -1621,7 +1632,9 @@ pub mod v3 {
             self.current_context = first_point.scanner_channel() as usize;
             *context = self.current_context;
 
-            self.contexts[self.current_context].init_from_last(&first_point);
+            self.contexts[self.current_context]
+                .get_or_insert_with(Default::default)
+                .init_from_last(&first_point);
             self.last_values[self.current_context] = first_point;
             Ok(())
         }
@@ -1638,7 +1651,7 @@ pub mod v3 {
             let scanner_channel = current_point.scanner_channel();
             let scanner_channel_changed = scanner_channel != self.current_context as u8;
 
-            if scanner_channel_changed && !self.contexts[scanner_channel as usize].unused {
+            if scanner_channel_changed && !self.contexts[scanner_channel as usize].is_none() {
                 last_point = &mut self.last_values[scanner_channel as usize];
             }
 
@@ -1672,7 +1685,11 @@ pub mod v3 {
                 }
             }
             self.encoders.channel_returns_xy.encode_symbol(
-                &mut self.contexts[self.current_context].models.changed_values[lpr],
+                &mut self.contexts[self.current_context]
+                    .as_mut()
+                    .expect("active scanner channel")
+                    .models
+                    .changed_values[lpr],
                 changed_values as u32,
             )?;
 
@@ -1680,19 +1697,27 @@ pub mod v3 {
                 let diff = i32::from(scanner_channel) - self.current_context as i32;
                 let symbol = if diff > 0 { diff - 1 } else { diff + 4 - 1 };
                 self.encoders.channel_returns_xy.encode_symbol(
-                    &mut self.contexts[self.current_context].models.scanner_channel,
+                    &mut self.contexts[self.current_context]
+                        .as_mut()
+                        .expect("active scanner channel")
+                        .models
+                        .scanner_channel,
                     symbol as u32,
                 )?;
 
-                if self.contexts[scanner_channel as usize].unused {
-                    self.contexts[scanner_channel as usize].init_from_last(last_point);
+                if self.contexts[scanner_channel as usize].is_none() {
+                    self.contexts[scanner_channel as usize]
+                        .get_or_insert_with(Default::default)
+                        .init_from_last(last_point);
                     self.last_values[scanner_channel as usize] = *last_point;
                     last_point = &mut self.last_values[scanner_channel as usize];
                 }
                 self.current_context = scanner_channel as usize;
                 *context = self.current_context;
             }
-            let the_context = &mut self.contexts[self.current_context];
+            let the_context = self.contexts[self.current_context]
+                .as_mut()
+                .expect("active scanner channel");
 
             // if number of returns is different we compress it
             if (changed_values & (1 << 2)) != 0 {

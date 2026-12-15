@@ -222,6 +222,7 @@ impl<T: Write> ArithmeticEncoder<T> {
         Ok(())
     }
 
+    #[inline(always)]
     pub fn encode_symbol(
         &mut self,
         model: &mut models::ArithmeticModel,

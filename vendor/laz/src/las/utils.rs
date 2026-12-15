@@ -47,55 +47,65 @@ impl<T: Zero + Copy + PartialOrd> StreamingMedian<T> {
         }
     }
 
+    #[inline(always)]
     pub fn add(&mut self, v: T) {
-        unsafe {
-            if self.high {
-                if v < *self.values.get_unchecked(2) {
-                    *self.values.get_unchecked_mut(4) = *self.values.get_unchecked(3);
-                    *self.values.get_unchecked_mut(3) = *self.values.get_unchecked(2);
-                    if v < *self.values.get_unchecked(0) {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(1);
-                        *self.values.get_unchecked_mut(1) = *self.values.get_unchecked(0);
-                        *self.values.get_unchecked_mut(0) = v;
-                    } else if v < *self.values.get_unchecked(1) {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(1);
-                        *self.values.get_unchecked_mut(1) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(2) = v;
-                    }
+        let [a, b, c, d, e] = self.values;
+        // The high state evicts the largest element, the low state the smallest.
+        // Compare with the old median before inserting into the remaining four.
+        if self.high {
+            self.high = v < c;
+            self.values = [
+                if v < a { v } else { a },
+                if v < a {
+                    a
+                } else if v < b {
+                    v
                 } else {
-                    if v < *self.values.get_unchecked(3) {
-                        *self.values.get_unchecked_mut(4) = *self.values.get_unchecked(3);
-                        *self.values.get_unchecked_mut(3) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(4) = v;
-                    }
-                    self.high = false;
-                }
-            } else {
-                if *self.values.get_unchecked(2) < v {
-                    *self.values.get_unchecked_mut(0) = *self.values.get_unchecked(1);
-                    *self.values.get_unchecked_mut(1) = *self.values.get_unchecked(2);
-                    if *self.values.get_unchecked(4) < v {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(3);
-                        *self.values.get_unchecked_mut(3) = *self.values.get_unchecked(4);
-                        *self.values.get_unchecked_mut(4) = v;
-                    } else if *self.values.get_unchecked(3) < v {
-                        *self.values.get_unchecked_mut(2) = *self.values.get_unchecked(3);
-                        *self.values.get_unchecked_mut(3) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(2) = v;
-                    }
+                    b
+                },
+                if v < b {
+                    b
+                } else if v < c {
+                    v
                 } else {
-                    if *self.values.get_unchecked(1) < v {
-                        *self.values.get_unchecked_mut(0) = *self.values.get_unchecked(1);
-                        *self.values.get_unchecked_mut(1) = v;
-                    } else {
-                        *self.values.get_unchecked_mut(0) = v;
-                    }
-                    self.high = true;
-                }
-            }
+                    c
+                },
+                if v < c {
+                    c
+                } else if v < d {
+                    v
+                } else {
+                    d
+                },
+                if v < d { d } else { v },
+            ];
+        } else {
+            self.high = !(c < v);
+            self.values = [
+                if b < v { b } else { v },
+                if c < v {
+                    c
+                } else if b < v {
+                    v
+                } else {
+                    b
+                },
+                if d < v {
+                    d
+                } else if c < v {
+                    v
+                } else {
+                    c
+                },
+                if e < v {
+                    e
+                } else if d < v {
+                    v
+                } else {
+                    d
+                },
+                if e < v { v } else { e },
+            ];
         }
     }
 

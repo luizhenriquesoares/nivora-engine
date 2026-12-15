@@ -84,21 +84,29 @@ impl ArithmeticModel {
             model.table_shift = 0;
         }
 
-        model.distribution = vec![0u32; (model.symbols) as usize];
-        model.symbol_count = vec![0u32; (model.symbols) as usize];
-        model.update_cycle = model.symbols;
-
-        if !init_table.is_empty() {
-            for k in 0..model.symbols {
-                model.symbol_count[k as usize] = init_table[k as usize];
-            }
+        model.total_count = symbols;
+        model.symbol_count = if init_table.is_empty() {
+            vec![1; symbols as usize]
         } else {
-            for k in 0..model.symbols {
-                model.symbol_count[k as usize] = 1;
-            }
+            init_table[..symbols as usize].to_vec()
+        };
+        let scale = 0x8000_0000u32 / symbols;
+        if init_table.is_empty() {
+            model.distribution = (0..symbols)
+                .map(|k| (scale * k) >> (31 - DM_LENGTH_SHIFT))
+                .collect();
+        } else {
+            let mut sum = 0;
+            model.distribution = model
+                .symbol_count
+                .iter()
+                .map(|&count| {
+                    let v = (scale * sum) >> (31 - DM_LENGTH_SHIFT);
+                    sum += count;
+                    v
+                })
+                .collect();
         }
-
-        model.update();
         model.symbols_until_update = (model.symbols + 6) >> 1;
         model.update_cycle = (model.symbols + 6) >> 1;
         model
