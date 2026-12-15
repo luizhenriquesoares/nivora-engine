@@ -4,6 +4,24 @@ A local Rust CLI that converts LAS/LAZ 1.4 files into a single COPC file for spa
 
 **v0.3.0** · [Resume interrupted jobs](docs/guide.md#resume-an-interrupted-job) · [4 of 4 Barcelona tiles recovered with identical SHA-256](benchmark/Recovery.md)
 
+## Barcelona continuous benchmark · v0.4.1 · 14 Dec 2026
+
+The experimental v0.4.1 build is separate from the v0.3.0 source on this branch.
+
+**89,231,518 points in 9.109 s** (median across three consecutive batches). Each batch converted four original ICGC tiles sequentially. All three finished under 10 s, and all 12 processes stayed below 1.2 GiB peak RSS.
+
+| Batch | Elapsed | Peak process RSS |
+|---|---:|---:|
+| 1 | 9.109 s | 1,197.27 MiB |
+| 2 | 9.507 s | 1,183.95 MiB |
+| 3 | 8.975 s | 1,199.72 MiB |
+
+MacBook Air M4 · 10 threads · warm SSD input · 2 GiB RAM disk output. macOS reported battery power at 95% throughout. RSS excludes the RAM disk and OS file cache.
+
+Timing included process startup and file writes, with no scheduled pauses or hashing between conversions. After timing, all four final COPC files matched their reference SHA-256 digests. An [earlier low-battery run](benchmark/barcelona-2026-12-14/back_to_back041.jsonl) took 15.89–16.13 s per batch.
+
+[Report](benchmark/barcelona-2026-12-14/Report.md) · [Raw timings](benchmark/barcelona-2026-12-14/batches.jsonl) · [Power log](benchmark/barcelona-2026-12-14/power.jsonl) · [Test harness](benchmark/barcelona-2026-12-14/measure.py)
+
 ## Barcelona benchmark · v0.2
 
 **89,231,518 points in 13.57 seconds** across four original ICGC tiles.
