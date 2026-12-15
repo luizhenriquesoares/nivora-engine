@@ -22,19 +22,19 @@ Timing included process startup and file writes, with no scheduled pauses or has
 
 [Report](benchmark/barcelona-2026-12-14/Report.md) · [Raw timings](benchmark/barcelona-2026-12-14/batches.jsonl) · [Power log](benchmark/barcelona-2026-12-14/power.jsonl) · [Test harness](benchmark/barcelona-2026-12-14/measure.py)
 
-## Barcelona benchmark · v0.2
+## Barcelona benchmark · v0.4.1
 
-**89,231,518 points in 13.57 seconds** across four original ICGC tiles.
+**89,231,518 points in 9.109 seconds** across four original ICGC tiles.
 
 | Converter | Output format | Elapsed | Peak RSS | Output size |
 |---|---|---:|---:|---:|
-| **Nivora v0.2** | **COPC** | **13.57 s** | **1,283 MiB** | **1.38 GB** |
+| **Nivora v0.4.1** | **COPC** | **9.109 s** | **1,199.72 MiB** | **1.38 GB** |
 | PDAL 2.10 | COPC | 96.68 s | 2,069 MiB | 1.50 GB |
 | PotreeConverter | Uncompressed Potree 2 | 37.33 s | 2,393 MiB | 3.84 GB |
 
-MacBook Air M4 · 16 GiB RAM · SSD input · RAM disk output · One run per tile and tool.
+MacBook Air M4 · 16 GiB RAM · SSD input · RAM disk output · Ten threads for Nivora.
 
-[Validation and methodology](benchmark/Barcelona.md) · [Raw results](benchmark/runs.csv)
+Nivora reports the median time and highest peak RSS across [three consecutive batches](benchmark/barcelona-2026-12-14/Report.md). PDAL and PotreeConverter figures come from [earlier single runs per tile](benchmark/Barcelona.md).
 
 ## Architecture
 
