@@ -22,6 +22,37 @@ fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Cheap identity for very large inputs: size, modification time and the
+/// SHA-256 of both ends plus 64 evenly spaced 64 KiB samples. It detects a
+/// replaced or truncated file without reading every byte before each resume.
+pub fn fingerprint(path: &Path) -> Result<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let len = meta.len();
+    let modified = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut hash = Sha256::new();
+    hash.update(len.to_le_bytes());
+    hash.update(modified.to_le_bytes());
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut sample = |at: u64, size: usize, hash: &mut Sha256| -> Result<()> {
+        let size = size.min((len - at) as usize);
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut buf[..size])?;
+        hash.update(&buf[..size]);
+        Ok(())
+    };
+    sample(0, 1024 * 1024, &mut hash)?;
+    sample(len.saturating_sub(1024 * 1024), 1024 * 1024, &mut hash)?;
+    for i in 1..=64u64 {
+        sample(len / 65 * i, 65536, &mut hash)?;
+    }
+    Ok(format!("{len}-{modified}-{:x}", hash.finalize()))
+}
+
 pub struct Job {
     _lock: File,
     receipt: PathBuf,

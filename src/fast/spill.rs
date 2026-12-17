@@ -1,0 +1,1382 @@
+//! Single-pass adaptive partitioning with a fixed buffer budget.
+//!
+//! Every point is decoded once and routed to the deepest open partition.
+//! A partition that outgrows the subtree budget becomes an inner node:
+//! its stored prefix is replayed once through the same first-in-cell rule
+//! and later arrivals go straight to its children. Records wait in a shared
+//! buffer pool and leave it as compressed column blocks. The second pass
+//! loads one bounded partition at a time and emits nodes in tree order,
+//! so the result matches the other routes byte for byte.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    io::{BufReader, Read},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+// Above the leaf limit, so a planned split usually replays from memory.
+const FLUSH: usize = 131_072;
+const NONE: u32 = u32::MAX;
+const MAGIC: &[u8; 8] = b"NIVSPL02";
+
+pub struct Config {
+    /// Directory that holds the partition files.
+    pub dir: PathBuf,
+    /// State file. When set, partitions and progress survive a crash.
+    pub state: Option<PathBuf>,
+    pub signature: [u8; 32],
+    /// Bytes of records that may wait in memory during the first pass.
+    pub pool: usize,
+    /// Largest partition, in points, that the second pass loads at once.
+    pub part: usize,
+    pub interval: Duration,
+}
+
+pub fn budgets(ram: Option<u64>, width: usize, limit: usize) -> (usize, usize) {
+    let mib = ram.unwrap_or(1024).clamp(512, 4096) as usize;
+    let spare = mib - 300;
+    let pool = spare * 3 / 10;
+    // Two partitions are alive at once: one being indexed, one being encoded.
+    let part = (spare * 28 / 100 * 1024 * 1024 / (width + 12)).max(limit * 4);
+    (pool * 1024 * 1024, part)
+}
+
+/// Occupancy of one node's 128³ cells. Scans fill thin sheets of the cube, so
+/// it is kept as 16³ lazily allocated chunks of 8³ bits instead of a flat
+/// 256 KiB bitmap: memory follows the occupied surface, not the volume.
+struct Grid {
+    index: Box<[u16; 4096]>,
+    chunks: Vec<[u64; 8]>,
+}
+
+impl Grid {
+    const BASE: usize = 4096 * 2;
+    fn new() -> Self {
+        Self {
+            index: Box::new([0; 4096]),
+            chunks: Vec::new(),
+        }
+    }
+    #[inline]
+    fn locate(cell: usize) -> (usize, usize) {
+        let (x, y, z) = (cell >> 14, cell >> 7 & 127, cell & 127);
+        (
+            (x >> 3) << 8 | (y >> 3) << 4 | z >> 3,
+            (x & 7) << 6 | (y & 7) << 3 | (z & 7),
+        )
+    }
+    #[inline]
+    fn get(&self, cell: usize) -> bool {
+        let (chunk, bit) = Self::locate(cell);
+        match self.index[chunk] {
+            0 => false,
+            at => self.chunks[at as usize - 1][bit / 64] & 1 << (bit % 64) != 0,
+        }
+    }
+    /// Sets the cell and returns the bytes allocated for it.
+    #[inline]
+    fn set(&mut self, cell: usize) -> usize {
+        let (chunk, bit) = Self::locate(cell);
+        let mut grown = 0;
+        if self.index[chunk] == 0 {
+            self.chunks.push([0; 8]);
+            self.index[chunk] = self.chunks.len() as u16;
+            grown = 64;
+        }
+        self.chunks[self.index[chunk] as usize - 1][bit / 64] |= 1 << (bit % 64);
+        grown
+    }
+    fn bytes(&self) -> usize {
+        Self::BASE + self.chunks.len() * 64
+    }
+}
+
+struct Inner {
+    grid: Option<Grid>,
+    children: [u32; 8],
+}
+struct Slot {
+    // The sample predicts an oversized partition: split at the leaf limit.
+    planned: bool,
+    // Some records already left the buffer for the write stage or disk.
+    flushed: bool,
+    // Waiting for the next batch boundary to be split.
+    queued: bool,
+    // Point count above which the partition must be looked at for a split.
+    trigger: u64,
+    key: VoxelKey,
+    count: u64,
+    buf: Vec<u8>,
+    disk: u64,
+    file: u32,
+    inner: Option<Inner>,
+}
+pub(super) struct Router {
+    cfg: Config,
+    width: usize,
+    limit: usize,
+    slots: Vec<Slot>,
+    pending: usize,
+    ready: Vec<(usize, Vec<u8>)>,
+    staged: Vec<Job>,
+    todo: Vec<usize>,
+    next_file: u32,
+    garbage: Vec<u32>,
+    dirty: std::collections::HashSet<u32>,
+    live: u64,
+    peak: u64,
+    written: u64,
+    replayed: u64,
+    points: u64,
+    seen: u64,
+    plan: Vec<u64>,
+    scale: f64,
+    replay_time: Duration,
+    grids: usize,
+    grid_peak: usize,
+}
+
+fn spread(v: u64) -> u64 {
+    let mut x = v & 0x1F_FFFF;
+    x = (x | x << 32) & 0x001F_0000_0000_FFFF;
+    x = (x | x << 16) & 0x001F_0000_FF00_00FF;
+    x = (x | x << 8) & 0x100F_00F0_0F00_F00F;
+    x = (x | x << 4) & 0x10C3_0C30_C30C_30C3;
+    (x | x << 2) & 0x1249_2492_4924_9249
+}
+fn morton(x: u64, y: u64, z: u64) -> u64 {
+    spread(x) << 2 | spread(y) << 1 | spread(z)
+}
+fn hash(data: &[u8]) -> u64 {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ data.len() as u64;
+    let mut words = data.chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 29;
+    }
+    for &b in words.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^ (h >> 32)
+}
+
+// Columns compress far better than interleaved records. Coordinates are
+// stored as zigzag differences, every other byte position as its own plane.
+fn encode_block(raw: &[u8], w: usize) -> std::io::Result<Vec<u8>> {
+    let n = raw.len() / w;
+    let mut t = vec![0u8; raw.len()];
+    for k in 0..3 {
+        let mut prev = 0i32;
+        let (a, rest) = t[4 * k * n..].split_at_mut(n);
+        let (b, rest) = rest.split_at_mut(n);
+        let (c, rest) = rest.split_at_mut(n);
+        let d = &mut rest[..n];
+        for (i, p) in raw.chunks_exact(w).enumerate() {
+            let v = i32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap());
+            let delta = v.wrapping_sub(prev);
+            prev = v;
+            let z = ((delta << 1) ^ (delta >> 31)) as u32;
+            a[i] = z as u8;
+            b[i] = (z >> 8) as u8;
+            c[i] = (z >> 16) as u8;
+            d[i] = (z >> 24) as u8;
+        }
+    }
+    for (j, plane) in t[12 * n..].chunks_exact_mut(n.max(1)).enumerate() {
+        for (dst, p) in plane.iter_mut().zip(raw.chunks_exact(w)) {
+            *dst = p[12 + j];
+        }
+    }
+    let body = zstd::bulk::compress(&t, 1)?;
+    let mut out = Vec::with_capacity(16 + body.len());
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hash(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+fn decode_block(body: &[u8], n: usize, w: usize) -> std::io::Result<Vec<u8>> {
+    let t = zstd::bulk::decompress(body, n * w)?;
+    if t.len() != n * w {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut raw = vec![0u8; n * w];
+    for k in 0..3 {
+        let mut prev = 0i32;
+        let planes = &t[4 * k * n..4 * (k + 1) * n];
+        for (i, p) in raw.chunks_exact_mut(w).enumerate() {
+            let z = u32::from_le_bytes([
+                planes[i],
+                planes[n + i],
+                planes[2 * n + i],
+                planes[3 * n + i],
+            ]);
+            let delta = ((z >> 1) as i32) ^ -((z & 1) as i32);
+            prev = prev.wrapping_add(delta);
+            p[4 * k..4 * k + 4].copy_from_slice(&prev.to_le_bytes());
+        }
+    }
+    for (j, plane) in t[12 * n..].chunks_exact(n.max(1)).enumerate() {
+        for (src, p) in plane.iter().zip(raw.chunks_exact_mut(w)) {
+            p[12 + j] = *src;
+        }
+    }
+    Ok(raw)
+}
+
+struct Blocks {
+    r: BufReader<File>,
+    left: u64,
+}
+impl Blocks {
+    fn open(path: &Path, len: u64) -> Result<Self> {
+        Ok(Self {
+            r: BufReader::with_capacity(1 << 20, File::open(path)?),
+            left: len,
+        })
+    }
+    fn next(&mut self) -> Result<Option<(usize, Vec<u8>)>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        let mut head = [0u8; 16];
+        self.r.read_exact(&mut head)?;
+        let n = u32::from_le_bytes(head[..4].try_into()?) as usize;
+        let len = u32::from_le_bytes(head[4..8].try_into()?) as u64;
+        if n == 0 || len + 16 > self.left {
+            return Err("damaged partition file".into());
+        }
+        let mut body = vec![0; len as usize];
+        self.r.read_exact(&mut body)?;
+        if hash(&body).to_le_bytes() != head[8..] {
+            return Err("damaged partition block".into());
+        }
+        self.left -= len + 16;
+        Ok(Some((n, body)))
+    }
+}
+
+// Blocks of one partition, in arrival order, waiting to be compressed and appended.
+struct Job {
+    slot: usize,
+    path: PathBuf,
+    blocks: Vec<Vec<u8>>,
+}
+fn write_jobs(jobs: &[Job], w: usize) -> std::result::Result<Vec<(usize, u64)>, String> {
+    jobs.par_iter()
+        .map(|job| {
+            let run = || -> std::io::Result<u64> {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&job.path)?;
+                let mut bytes = 0u64;
+                for raw in &job.blocks {
+                    let block = encode_block(raw, w)?;
+                    f.write_all(&block)?;
+                    bytes += block.len() as u64;
+                }
+                Ok(bytes)
+            };
+            run()
+                .map(|bytes| (job.slot, bytes))
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+// Load one partition as packed blocks of exactly BLOCK records.
+fn load(
+    path: &Path,
+    disk: u64,
+    count: u64,
+    w: usize,
+    h: &las::Header,
+) -> Result<Vec<las::PointData>> {
+    let mut left = usize::try_from(count)?;
+    let mut out = Vec::with_capacity(left.div_ceil(BLOCK));
+    let mut cur = Vec::with_capacity(left.min(BLOCK) * w);
+    let mut blocks = Blocks::open(path, disk)?;
+    loop {
+        let mut batch = Vec::new();
+        while batch.len() < 16 {
+            match blocks.next()? {
+                Some(b) => batch.push(b),
+                None => break,
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let raw = batch
+            .par_iter()
+            .map(|(n, body)| decode_block(body, *n, w).map_err(|e| e.to_string()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for block in raw {
+            let mut bytes = block.as_slice();
+            while !bytes.is_empty() {
+                let take = bytes.len().min(BLOCK * w - cur.len());
+                cur.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                left = left
+                    .checked_sub(take / w)
+                    .ok_or("partition holds more points than recorded")?;
+                if cur.len() == BLOCK * w {
+                    let next = Vec::with_capacity(left.min(BLOCK) * w);
+                    out.push(stream::packed(h, std::mem::replace(&mut cur, next))?);
+                }
+            }
+        }
+    }
+    if left != 0 {
+        return Err("partition holds fewer points than recorded".into());
+    }
+    if !cur.is_empty() {
+        out.push(stream::packed(h, cur)?);
+    }
+    Ok(out)
+}
+
+/// What the second pass has already committed to the output.
+pub(super) struct Progress {
+    pub units: u64,
+    pub base: u64,
+    pub pos: u64,
+    pub total: u64,
+    pub entries: Vec<u8>,
+}
+pub(super) struct Resume {
+    pub next_block: usize,
+    pub times: (f64, f64),
+    pub counts: [u64; 15],
+    pub progress: Option<Progress>,
+}
+
+impl Router {
+    fn path(&self, file: u32) -> PathBuf {
+        self.cfg.dir.join(format!("s-{file}"))
+    }
+    // Estimated points inside a node, from the sorted sample of Morton codes.
+    fn estimate(&self, key: VoxelKey) -> f64 {
+        if key.level == 0 {
+            return self.points as f64;
+        }
+        if key.level > DEEP || self.plan.is_empty() {
+            return 0.;
+        }
+        let bits = 3 * key.level as u32;
+        let prefix = morton(key.x as u64, key.y as u64, key.z as u64);
+        let low = prefix << (63 - bits);
+        let high = low + (1u64 << (63 - bits));
+        let a = self.plan.partition_point(|&c| c < low);
+        let b = self.plan.partition_point(|&c| c < high);
+        (b - a) as f64 * self.scale
+    }
+    fn slot(&mut self, key: VoxelKey) -> u32 {
+        let planned = key.level < 30 && self.estimate(key) > self.cfg.part as f64 * 0.75;
+        self.slots.push(Slot {
+            planned,
+            flushed: false,
+            queued: false,
+            trigger: if planned { self.limit } else { self.cfg.part } as u64,
+            key,
+            count: 0,
+            buf: Vec::new(),
+            disk: 0,
+            file: self.next_file,
+            inner: None,
+        });
+        self.next_file += 1;
+        (self.slots.len() - 1) as u32
+    }
+    pub(super) fn open(
+        cfg: Config,
+        width: usize,
+        limit: usize,
+        points: u64,
+    ) -> Result<(Self, Option<Resume>)> {
+        let mut r = Self {
+            cfg,
+            width,
+            limit,
+            slots: Vec::new(),
+            pending: 0,
+            ready: Vec::new(),
+            staged: Vec::new(),
+            todo: Vec::new(),
+            next_file: 0,
+            garbage: Vec::new(),
+            dirty: Default::default(),
+            live: 0,
+            peak: 0,
+            written: 0,
+            replayed: 0,
+            points,
+            seen: 0,
+            plan: Vec::new(),
+            scale: 0.,
+            replay_time: Duration::ZERO,
+            grids: 0,
+            grid_peak: 0,
+        };
+        let resume = r.restore()?;
+        if resume.is_none() {
+            r.slots.clear();
+            r.next_file = 0;
+            r.live = 0;
+            r.sweep()?;
+            r.slot(VoxelKey::root());
+        }
+        Ok((r, resume))
+    }
+    // Remove partition files that the current state does not reference.
+    fn sweep(&self) -> Result<()> {
+        let known: std::collections::HashSet<String> = self
+            .slots
+            .iter()
+            .filter(|s| s.disk > 0)
+            .map(|s| format!("s-{}", s.file))
+            .collect();
+        for entry in std::fs::read_dir(&self.cfg.dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name
+                .strip_prefix("s-")
+                .is_some_and(|s| s.parse::<u32>().is_ok())
+                && !known.contains(&name)
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    #[inline]
+    fn push(&mut self, c: &Cloud, i: usize, p: &[u8]) -> Result<()> {
+        let s = &mut self.slots[i];
+        // Common case: room in the buffer and no split due.
+        if s.buf.len() + 2 * p.len() <= s.buf.capacity() {
+            s.buf.extend_from_slice(p);
+            s.count += 1;
+        } else {
+            self.store(i, p);
+        }
+        if self.slots[i].count > self.slots[i].trigger {
+            return self.grow(c, i);
+        }
+        Ok(())
+    }
+    // Append whole records to a partition buffer, retiring it whenever it fills.
+    fn store(&mut self, i: usize, mut bytes: &[u8]) {
+        let w = self.width;
+        while !bytes.is_empty() {
+            let s = &mut self.slots[i];
+            let take = bytes.len().min(FLUSH * w - s.buf.len());
+            let need = s.buf.len() + take;
+            if need > s.buf.capacity() {
+                let old = s.buf.capacity();
+                let goal = need.max(old * 2).clamp(64 * w, FLUSH * w);
+                s.buf.reserve_exact(goal - s.buf.len());
+                self.pending += s.buf.capacity() - old;
+            }
+            s.buf.extend_from_slice(&bytes[..take]);
+            s.count += (take / w) as u64;
+            bytes = &bytes[take..];
+            if s.buf.len() == FLUSH * w {
+                self.retire(i);
+            }
+        }
+        if self.pending > self.room() {
+            self.evict();
+        }
+    }
+    fn grow(&mut self, c: &Cloud, i: usize) -> Result<()> {
+        let s = &self.slots[i];
+        if s.inner.is_some() || s.queued {
+            return Ok(());
+        }
+        // Any node above the leaf limit is an inner node of the final tree,
+        // so splitting early is always valid. Do it where the sample predicts
+        // an oversized partition: the replayed prefix stays short.
+        let over = s.count > self.cfg.part as u64;
+        if !over && !(s.planned && s.count > self.limit as u64) {
+            return Ok(());
+        }
+        if s.key.level >= 30 {
+            return Err("too many coincident points".into());
+        }
+        if s.flushed {
+            // Its earlier records may still be in the write stage. Split at
+            // the batch boundary, once everything is on disk.
+            self.slots[i].queued = true;
+            self.slots[i].trigger = u64::MAX;
+            self.todo.push(i);
+            return Ok(());
+        }
+        let now = Instant::now();
+        let buf = std::mem::take(&mut self.slots[i].buf);
+        self.pending -= buf.capacity();
+        self.begin_inner(i);
+        for p in buf.chunks_exact(self.width) {
+            self.route(c, i, p, c.code(p))?;
+        }
+        self.replay_time += now.elapsed();
+        Ok(())
+    }
+    fn begin_inner(&mut self, i: usize) {
+        let s = &mut self.slots[i];
+        self.replayed += s.count;
+        s.count = 0;
+        s.disk = 0;
+        s.flushed = false;
+        s.queued = false;
+        s.trigger = u64::MAX;
+        s.file = self.next_file;
+        s.inner = Some(Inner {
+            grid: Some(Grid::new()),
+            children: [NONE; 8],
+        });
+        self.next_file += 1;
+        self.grids += Grid::BASE;
+        self.grid_peak = self.grid_peak.max(self.grids);
+    }
+    /// Buffer bytes allowed once the occupancy grids have taken their share.
+    fn room(&self) -> usize {
+        self.cfg
+            .pool
+            .saturating_sub(self.grids)
+            .max(self.cfg.pool / 4)
+    }
+    fn retire(&mut self, i: usize) {
+        let buf = std::mem::take(&mut self.slots[i].buf);
+        self.pending -= buf.capacity();
+        if !buf.is_empty() {
+            self.slots[i].flushed = true;
+            self.ready.push((i, buf));
+        }
+    }
+    // Largest buffers leave first, so hot partitions keep large blocks.
+    fn evict(&mut self) {
+        let mut order: Vec<(usize, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.buf.capacity() > 0)
+            .map(|(i, s)| (s.buf.capacity(), i))
+            .collect();
+        order.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, i) in order {
+            if self.pending <= self.room() / 8 * 7 {
+                break;
+            }
+            self.retire(i);
+        }
+    }
+    // Hand retired buffers to the write stage, grouped by partition in order.
+    fn stage(&mut self) {
+        // A partition must never have two jobs: they would append concurrently.
+        let mut at: std::collections::HashMap<usize, usize> = self
+            .staged
+            .iter()
+            .enumerate()
+            .map(|(k, job)| (job.slot, k))
+            .collect();
+        for (i, raw) in std::mem::take(&mut self.ready) {
+            let k = *at.entry(i).or_insert_with(|| {
+                self.staged.push(Job {
+                    slot: i,
+                    path: self.cfg.dir.join(format!("s-{}", self.slots[i].file)),
+                    blocks: Vec::new(),
+                });
+                self.staged.len() - 1
+            });
+            self.staged[k].blocks.push(raw);
+        }
+    }
+    fn settle(&mut self, written: Vec<(usize, u64)>) {
+        for (i, bytes) in written {
+            let s = &mut self.slots[i];
+            s.disk += bytes;
+            self.live += bytes;
+            self.written += bytes;
+            if self.cfg.state.is_some() {
+                self.dirty.insert(s.file);
+            }
+        }
+        self.peak = self.peak.max(self.live);
+    }
+    // Synchronous flush of everything retired so far. Batch boundaries only.
+    fn write_ready(&mut self) -> Result<()> {
+        self.stage();
+        let jobs = std::mem::take(&mut self.staged);
+        let written = write_jobs(&jobs, self.width)?;
+        self.settle(written);
+        Ok(())
+    }
+    fn discard(&mut self, file: u32, bytes: u64) -> Result<()> {
+        self.live -= bytes;
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.cfg.state.is_some() {
+            self.garbage.push(file);
+        } else {
+            std::fs::remove_file(self.path(file))?;
+        }
+        Ok(())
+    }
+    // Turn a full partition into an inner node and replay its prefix in order.
+    fn convert(&mut self, c: &Cloud, i: usize) -> Result<()> {
+        let now = Instant::now();
+        self.retire(i);
+        self.write_ready()?;
+        let (file, disk) = (self.slots[i].file, self.slots[i].disk);
+        self.begin_inner(i);
+        let mut blocks = Blocks::open(&self.path(file), disk)?;
+        let w = self.width;
+        loop {
+            let mut batch = Vec::new();
+            while batch.len() < 16 {
+                match blocks.next()? {
+                    Some(b) => batch.push(b),
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let raw = batch
+                .par_iter()
+                .map(|(n, body)| {
+                    let block = decode_block(body, *n, w).map_err(|e| e.to_string())?;
+                    let codes: Vec<u64> = block.chunks_exact(w).map(|p| c.code(p)).collect();
+                    Ok((block, codes))
+                })
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            for (block, codes) in raw {
+                for (p, &code) in block.chunks_exact(w).zip(&codes) {
+                    self.route(c, i, p, code)?;
+                }
+            }
+        }
+        drop(blocks);
+        self.replay_time += now.elapsed();
+        self.discard(file, disk)
+    }
+    // Split every partition that asked for it during the batch.
+    fn boundary(&mut self, c: &Cloud) -> Result<()> {
+        while let Some(i) = self.todo.pop() {
+            self.convert(c, i)?;
+        }
+        Ok(())
+    }
+    fn route(&mut self, c: &Cloud, mut i: usize, p: &[u8], code: u64) -> Result<()> {
+        loop {
+            let limit = self.limit as u64;
+            let s = &mut self.slots[i];
+            let Some(inner) = &mut s.inner else {
+                return self.push(c, i, p);
+            };
+            let cell = if s.key.level <= DEEP {
+                let shift = (DEEP - s.key.level) as u32;
+                let axis = |at: u32| ((code >> at >> shift) & 127) as usize;
+                (axis(42) * GRID + axis(21)) * GRID + axis(0)
+            } else {
+                c.cell(s.key, p)
+            };
+            if let Some(grid) = &mut inner.grid {
+                if !grid.get(cell) {
+                    self.grids += grid.set(cell);
+                    if s.count + 1 == limit {
+                        self.grids -= grid.bytes();
+                        inner.grid = None;
+                    }
+                    self.grid_peak = self.grid_peak.max(self.grids);
+                    self.store(i, p);
+                    return Ok(());
+                }
+            }
+            let oct = (cell >> 20) | ((cell >> 12) & 2) | ((cell >> 4) & 4);
+            let mut child = inner.children[oct];
+            if child == NONE {
+                let key = s.key.child(oct as u8)?;
+                child = self.slot(key);
+                self.slots[i].inner.as_mut().unwrap().children[oct] = child;
+            }
+            i = child as usize;
+        }
+    }
+    // Read-only descent, safe to run in parallel before the serial pass.
+    // A saturated node only forwards. A node that still picks representatives
+    // forwards every point whose cell is already taken: bits are never cleared,
+    // so that outcome cannot change. The result is a prefix of the final path.
+    fn walk(&self, code: u64) -> u32 {
+        let mut i = 0usize;
+        loop {
+            let s = &self.slots[i];
+            let Some(inner) = &s.inner else {
+                return i as u32;
+            };
+            if s.key.level > DEEP {
+                return i as u32;
+            }
+            let shift = (DEEP - s.key.level) as u32;
+            let axis = |at: u32| ((code >> at >> shift) & 127) as usize;
+            let (x, y, z) = (axis(42), axis(21), axis(0));
+            if let Some(grid) = &inner.grid {
+                let cell = (x * GRID + y) * GRID + z;
+                if !grid.get(cell) {
+                    return i as u32;
+                }
+            }
+            let child = inner.children[x >> 6 | (y >> 6) << 1 | (z >> 6) << 2];
+            if child == NONE {
+                return i as u32;
+            }
+            i = child as usize;
+        }
+    }
+    pub(super) fn feed(
+        &mut self,
+        c: &Cloud,
+        bytes: &[u8],
+        codes: &[u64],
+        starts: &[u32],
+    ) -> Result<()> {
+        for ((p, &code), &start) in bytes.chunks_exact(self.width).zip(codes).zip(starts) {
+            self.route(c, start as usize, p, code)?;
+        }
+        self.seen += codes.len() as u64;
+        Ok(())
+    }
+    fn flush_all(&mut self) -> Result<()> {
+        for i in 0..self.slots.len() {
+            self.retire(i);
+        }
+        self.write_ready()
+    }
+    fn take_staged(&mut self) -> Vec<Job> {
+        std::mem::take(&mut self.staged)
+    }
+    fn save(
+        &mut self,
+        phase: u8,
+        next_block: usize,
+        times: (f64, f64),
+        counts: &[u64; 15],
+        progress: Option<(u64, u64, u64, u64, &[u8])>,
+    ) -> Result<()> {
+        let Some(path) = self.cfg.state.clone() else {
+            return Ok(());
+        };
+        for file in std::mem::take(&mut self.dirty) {
+            match File::open(self.path(file)) {
+                Ok(f) => fsync(&f)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(MAGIC);
+        b.push(phase);
+        b.extend_from_slice(&(next_block as u64).to_le_bytes());
+        b.extend_from_slice(&times.0.to_le_bytes());
+        b.extend_from_slice(&times.1.to_le_bytes());
+        for c in counts {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        b.extend_from_slice(&self.next_file.to_le_bytes());
+        b.extend_from_slice(&self.written.to_le_bytes());
+        b.extend_from_slice(&self.peak.to_le_bytes());
+        b.extend_from_slice(&self.replayed.to_le_bytes());
+        b.extend_from_slice(&(self.slots.len() as u32).to_le_bytes());
+        for s in &self.slots {
+            for v in [s.key.level, s.key.x, s.key.y, s.key.z] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&s.count.to_le_bytes());
+            b.extend_from_slice(&s.disk.to_le_bytes());
+            b.extend_from_slice(&s.file.to_le_bytes());
+            match &s.inner {
+                None => b.push(0),
+                Some(inner) => {
+                    b.push(1 + inner.grid.is_some() as u8);
+                    for c in inner.children {
+                        b.extend_from_slice(&c.to_le_bytes());
+                    }
+                    if let Some(grid) = &inner.grid {
+                        b.extend_from_slice(&(grid.chunks.len() as u16).to_le_bytes());
+                        for (chunk, &at) in grid.index.iter().enumerate() {
+                            if at != 0 {
+                                b.extend_from_slice(&(chunk as u16).to_le_bytes());
+                                for word in grid.chunks[at as usize - 1] {
+                                    b.extend_from_slice(&word.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (units, base, pos, total, entries) = progress.unwrap_or((0, 0, 0, 0, &[]));
+        for v in [units, base, pos, total, entries.len() as u64] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(entries);
+        let sum = Sha256::new()
+            .chain_update(self.cfg.signature)
+            .chain_update(&b)
+            .finalize();
+        b.extend_from_slice(&sum);
+        let tmp = path.with_extension("tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(&b)?;
+        fsync(&f)?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+        if let Some(dir) = path.parent() {
+            fsync(&File::open(dir)?)?;
+        }
+        // Only now is it safe to drop files the previous state still referenced.
+        for file in std::mem::take(&mut self.garbage) {
+            match std::fs::remove_file(self.path(file)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+    fn restore(&mut self) -> Result<Option<Resume>> {
+        let Some(path) = &self.cfg.state else {
+            return Ok(None);
+        };
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let parsed = self.parse(&data);
+        match parsed {
+            Ok(r) => Ok(Some(r)),
+            Err(e) => {
+                eprintln!("invalid partition state ({e}), starting over");
+                Ok(None)
+            }
+        }
+    }
+    fn parse(&mut self, data: &[u8]) -> Result<Resume> {
+        if data.len() < 40 || &data[..8] != MAGIC {
+            return Err("unknown format".into());
+        }
+        let (body, sum) = data.split_at(data.len() - 32);
+        let expected = Sha256::new()
+            .chain_update(self.cfg.signature)
+            .chain_update(body)
+            .finalize();
+        if expected.as_slice() != sum {
+            return Err("checksum mismatch".into());
+        }
+        let mut at = 8usize;
+        let mut take = |n: usize| -> Result<&[u8]> {
+            let s = body.get(at..at + n).ok_or("truncated state")?;
+            at += n;
+            Ok(s)
+        };
+        let phase = take(1)?[0];
+        let next_block = u64::from_le_bytes(take(8)?.try_into()?) as usize;
+        let times = (
+            f64::from_le_bytes(take(8)?.try_into()?),
+            f64::from_le_bytes(take(8)?.try_into()?),
+        );
+        let mut counts = [0u64; 15];
+        for c in &mut counts {
+            *c = u64::from_le_bytes(take(8)?.try_into()?);
+        }
+        self.next_file = u32::from_le_bytes(take(4)?.try_into()?);
+        self.written = u64::from_le_bytes(take(8)?.try_into()?);
+        self.peak = u64::from_le_bytes(take(8)?.try_into()?);
+        self.replayed = u64::from_le_bytes(take(8)?.try_into()?);
+        let n = u32::from_le_bytes(take(4)?.try_into()?);
+        let mut slots = Vec::new();
+        let mut live = 0u64;
+        let mut grids = 0usize;
+        for _ in 0..n {
+            let mut k = [0i32; 4];
+            for v in &mut k {
+                *v = i32::from_le_bytes(take(4)?.try_into()?);
+            }
+            let count = u64::from_le_bytes(take(8)?.try_into()?);
+            let disk = u64::from_le_bytes(take(8)?.try_into()?);
+            let file = u32::from_le_bytes(take(4)?.try_into()?);
+            let kind = take(1)?[0];
+            let inner = if kind == 0 {
+                None
+            } else {
+                let mut children = [NONE; 8];
+                for c in &mut children {
+                    *c = u32::from_le_bytes(take(4)?.try_into()?);
+                    if *c != NONE && *c >= n {
+                        return Err("invalid child".into());
+                    }
+                }
+                let grid = if kind == 2 {
+                    let mut grid = Grid::new();
+                    for _ in 0..u16::from_le_bytes(take(2)?.try_into()?) {
+                        let chunk = u16::from_le_bytes(take(2)?.try_into()?) as usize;
+                        if chunk >= 4096 || grid.index[chunk] != 0 {
+                            return Err("invalid grid".into());
+                        }
+                        let mut words = [0u64; 8];
+                        for (w, raw) in words.iter_mut().zip(take(64)?.chunks_exact(8)) {
+                            *w = u64::from_le_bytes(raw.try_into().unwrap());
+                        }
+                        grid.chunks.push(words);
+                        grid.index[chunk] = grid.chunks.len() as u16;
+                    }
+                    grids += grid.bytes();
+                    Some(grid)
+                } else {
+                    None
+                };
+                Some(Inner { grid, children })
+            };
+            live += disk;
+            slots.push(Slot {
+                planned: false,
+                flushed: disk > 0,
+                queued: false,
+                trigger: if kind == 0 {
+                    self.cfg.part as u64
+                } else {
+                    u64::MAX
+                },
+                key: VoxelKey {
+                    level: k[0],
+                    x: k[1],
+                    y: k[2],
+                    z: k[3],
+                },
+                count,
+                buf: Vec::new(),
+                disk,
+                file,
+                inner,
+            });
+        }
+        let mut v = [0u64; 5];
+        for x in &mut v {
+            *x = u64::from_le_bytes(take(8)?.try_into()?);
+        }
+        let entries = take(v[4] as usize)?.to_vec();
+        if slots.is_empty() || !matches!(phase, 1 | 2) {
+            return Err("empty state".into());
+        }
+        self.slots = slots;
+        self.live = live;
+        self.grids = grids;
+        self.grid_peak = grids;
+        // Later appends belong to work after this state. Cut them off.
+        // Files consumed before the state was written are already gone.
+        let skip = if phase == 2 {
+            self.consumed(v[0])
+        } else {
+            Default::default()
+        };
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.disk == 0 || skip.contains(&i) {
+                continue;
+            }
+            let f = OpenOptions::new().write(true).open(self.path(s.file))?;
+            let len = f.metadata()?.len();
+            if len < s.disk {
+                return Err("partition file is shorter than recorded".into());
+            }
+            if len > s.disk {
+                f.set_len(s.disk)?;
+            }
+        }
+        for &i in &skip {
+            self.live -= self.slots[i].disk;
+            self.slots[i].disk = 0;
+        }
+        self.sweep()?;
+        Ok(Resume {
+            next_block,
+            times,
+            counts,
+            progress: (phase == 2).then_some(Progress {
+                units: v[0],
+                base: v[1],
+                pos: v[2],
+                total: v[3],
+                entries,
+            }),
+        })
+    }
+    fn order(&self) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.slots.len());
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            order.push(i);
+            if let Some(inner) = &self.slots[i].inner {
+                for &c in inner.children.iter().rev() {
+                    if c != NONE {
+                        stack.push(c as usize);
+                    }
+                }
+            }
+        }
+        order
+    }
+    fn consumed(&self, units: u64) -> std::collections::HashSet<usize> {
+        self.order().into_iter().take(units as usize).collect()
+    }
+
+    pub(super) fn finish(&self) {
+        let inner = self.slots.iter().filter(|s| s.inner.is_some()).count();
+        eprintln!(
+            "scratch_peak_bytes={} scratch_written_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={}",
+            self.peak,
+            self.written,
+            self.slots.len(),
+            inner,
+            self.grid_peak,
+            self.replayed,
+            self.replay_time.as_millis()
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run<W: Durable>(
+    cfg: Config,
+    cloud: &mut Cloud,
+    h: &las::Header,
+    blocks: usize,
+    stride: usize,
+    read: &(impl Fn(Vec<usize>) -> Result<Vec<Part>> + Sync),
+    em: &mut Emitter<W>,
+    times: &mut (f64, f64),
+    counts: &mut [u64; 15],
+    read_time: &mut Duration,
+    split_time: &mut Duration,
+) -> Result<()> {
+    let interval = cfg.interval;
+    let (mut router, resume) = Router::open(cfg, cloud.width, cloud.limit, h.number_of_points())?;
+    let mut first = 0;
+    let mut progress = None;
+    if let Some(r) = resume {
+        first = r.next_block;
+        *times = r.times;
+        *counts = r.counts;
+        progress = r.progress;
+        eprintln!(
+            "resumed blocks={}/{} committed_units={}",
+            first.min(blocks),
+            blocks,
+            progress.as_ref().map_or(0, |p| p.units)
+        );
+    }
+    let mut last = Instant::now();
+    let pass = Instant::now();
+    if progress.is_none() {
+        em.rewind_to_start()?;
+        let shared: &Cloud = cloud;
+        let width = shared.width;
+        // Decode a thin, evenly spaced sample to learn where the cloud is dense.
+        // The estimate only decides when to split. It never changes the result.
+        if h.number_of_points() > router.cfg.part as u64 && blocks >= 64 {
+            let now = Instant::now();
+            let step = (blocks / 4096).max(16);
+            let picks: Vec<usize> = (step / 2..blocks).step_by(step).collect();
+            let thin = (picks.len() * BLOCK / 2_000_000).max(16);
+            let mut codes = Vec::new();
+            let mut sampled = 0u64;
+            for group in picks.chunks(stride) {
+                for (b, _, _) in read(group.to_vec())? {
+                    sampled += b.len() as u64;
+                    codes.extend(b.raw_bytes().chunks_exact(width).step_by(thin).map(|p| {
+                        let c = shared.code(p);
+                        morton(c >> 42, (c >> 21) & 0x1F_FFFF, c & 0x1F_FFFF)
+                    }));
+                }
+            }
+            codes.par_sort_unstable();
+            router.scale = h.number_of_points() as f64 / codes.len().max(1) as f64;
+            router.plan = codes;
+            for i in 0..router.slots.len() {
+                let key = router.slots[i].key;
+                let planned =
+                    key.level < 30 && router.estimate(key) > router.cfg.part as f64 * 0.75;
+                let s = &mut router.slots[i];
+                s.planned = planned;
+                if s.inner.is_none() && !s.queued {
+                    s.trigger = if planned {
+                        router.limit
+                    } else {
+                        router.cfg.part
+                    } as u64;
+                }
+            }
+            *read_time += now.elapsed();
+            eprintln!(
+                "sampled_points={sampled} sample_ms={}",
+                now.elapsed().as_millis()
+            );
+        }
+        let load = |from: usize| -> std::result::Result<Vec<(Part, Vec<u64>)>, String> {
+            let parts =
+                read((from..(from + stride).min(blocks)).collect()).map_err(|e| e.to_string())?;
+            Ok(parts
+                .into_par_iter()
+                .map(|part| {
+                    let codes = part
+                        .0
+                        .raw_bytes()
+                        .chunks_exact(width)
+                        .map(|p| shared.code(p))
+                        .collect();
+                    (part, codes)
+                })
+                .collect())
+        };
+        let now = Instant::now();
+        let mut batch = if first < blocks {
+            load(first)?
+        } else {
+            Vec::new()
+        };
+        *read_time += now.elapsed();
+        while first < blocks {
+            let next = first + stride;
+            let now = Instant::now();
+            let current = std::mem::take(&mut batch);
+            for ((_, t, c), _) in &current {
+                *times = (times.0.min(t.0), times.1.max(t.1));
+                for i in 0..15 {
+                    counts[i] += c[i]
+                }
+            }
+            let jobs = router.take_staged();
+            // Three things overlap: decoding the next batch, compressing what the
+            // previous batch retired, and routing the current batch.
+            let (ahead, (written, fed)) = rayon::join(
+                || {
+                    if next < blocks {
+                        load(next)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                || {
+                    rayon::join(
+                        || write_jobs(&jobs, width),
+                        || -> std::result::Result<(), String> {
+                            let frozen = &router;
+                            let starts: Vec<Vec<u32>> = current
+                                .par_iter()
+                                .map(|(_, codes)| codes.iter().map(|&c| frozen.walk(c)).collect())
+                                .collect();
+                            for (((b, _, _), codes), starts) in current.iter().zip(&starts) {
+                                router
+                                    .feed(shared, b.raw_bytes(), codes, starts)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Ok(())
+                        },
+                    )
+                },
+            );
+            router.settle(written?);
+            drop(jobs);
+            fed?;
+            batch = ahead?;
+            router.boundary(shared)?;
+            router.stage();
+            *split_time += now.elapsed();
+            first = next;
+            if router.cfg.state.is_some() && last.elapsed() >= interval && first < blocks {
+                router.flush_all()?;
+                router.save(1, first, *times, counts, None)?;
+                eprintln!("checkpoint blocks={}/{}", first.min(blocks), blocks);
+                last = Instant::now();
+            }
+        }
+        // Free the whole buffer pool before the second pass needs its memory.
+        router.flush_all()?;
+        if router.cfg.state.is_some() {
+            router.save(2, blocks, *times, counts, Some((0, 0, em.pos, 0, &[])))?;
+            eprintln!("checkpoint partitions sealed");
+        }
+        router.plan = Vec::new();
+        release_unused();
+        eprintln!(
+            "first_pass_ms={} first_pass_peak_rss_mib={}",
+            pass.elapsed().as_millis(),
+            peak_rss() >> 20
+        );
+    } else if let Some(p) = &progress {
+        em.restore(p)?;
+    }
+    let done = progress.map_or(0, |p| p.units) as usize;
+    struct Unit {
+        slot: usize,
+        key: VoxelKey,
+        count: u64,
+        disk: u64,
+        file: u32,
+        path: PathBuf,
+        inner: bool,
+    }
+    let units: Vec<Unit> = router
+        .order()
+        .into_iter()
+        .map(|i| {
+            let s = &router.slots[i];
+            Unit {
+                slot: i,
+                key: s.key,
+                count: s.count,
+                disk: s.disk,
+                file: s.file,
+                path: router.path(s.file),
+                inner: s.inner.is_some(),
+            }
+        })
+        .collect();
+    let template: &Cloud = cloud;
+    // One partition is loaded and indexed while the previous one is encoded.
+    // The rendezvous channel keeps at most two partitions in memory.
+    type Built = (Cloud, Vec<Node>, Duration);
+    let build = |u: &Unit| -> std::result::Result<Built, String> {
+        let now = Instant::now();
+        let len = u32::try_from(u.count).map_err(|e| e.to_string())?;
+        if len == 0 {
+            return Err("invalid partition cardinality".into());
+        }
+        let c = Cloud {
+            pool: Pool::default(),
+            blocks: load(&u.path, u.disk, u.count, template.width, h).map_err(|e| e.to_string())?,
+            width: template.width,
+            low: template.low,
+            scale: template.scale,
+            offset: template.offset,
+            side: template.side,
+            limit: template.limit,
+        };
+        let mut nodes = Vec::new();
+        if u.inner {
+            nodes.push(Node {
+                key: u.key,
+                ids: (0..len).collect(),
+            });
+        } else {
+            c.split(u.key, len as usize, 0..len, &mut nodes, true)
+                .map_err(|e| e.to_string())?;
+            c.pool.lock().unwrap().clear();
+        }
+        Ok((c, nodes, now.elapsed()))
+    };
+    // Consecutive small partitions travel together, up to one partition budget.
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = done.min(units.len());
+    while at < units.len() {
+        let mut end = at + 1;
+        let mut points = units[at].count;
+        while end < units.len() && points + units[end].count <= router.cfg.part as u64 {
+            points += units[end].count;
+            end += 1;
+        }
+        groups.push(at..end);
+        at = end;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<Vec<Built>, String>>(0);
+    let (units, groups) = (&units, &groups);
+    std::thread::scope(|scope| -> Result<()> {
+        scope.spawn(move || {
+            for g in groups {
+                let built: std::result::Result<Vec<Built>, String> =
+                    units[g.clone()].par_iter().map(&build).collect();
+                let failed = built.is_err();
+                if tx.send(built).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        for g in groups {
+            let built = rx.recv().map_err(|_| "partition loader stopped")??;
+            let mut large = false;
+            let refs: Vec<(&Cloud, &[Node])> = built
+                .iter()
+                .map(|(c, nodes, spent)| {
+                    *split_time += *spent;
+                    (c, nodes.as_slice())
+                })
+                .collect();
+            em.emit_groups(&refs)?;
+            drop(refs);
+            drop(built);
+            for u in &units[g.clone()] {
+                large |= u.count as usize > template.limit * 8;
+                router.slots[u.slot].disk = 0;
+                router.discard(u.file, u.disk)?;
+            }
+            if large {
+                release_unused();
+            }
+            if router.cfg.state.is_some() && last.elapsed() >= interval && g.end < units.len() {
+                em.sync()?;
+                router.save(
+                    2,
+                    blocks,
+                    *times,
+                    counts,
+                    Some((g.end as u64, em.base as u64, em.pos, em.total, &em.entries)),
+                )?;
+                eprintln!("checkpoint units={}/{}", g.end, units.len());
+                last = Instant::now();
+            }
+        }
+        Ok(())
+    })?;
+    router.finish();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn block_codec_roundtrip() {
+        for (n, w) in [(1usize, 30usize), (7, 36), (4097, 42), (300, 80)] {
+            let mut raw = vec![0u8; n * w];
+            let mut state = 0x1234_5678_9ABC_DEF0u64;
+            for (i, b) in raw.iter_mut().enumerate() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = if i % w < 12 {
+                    (state >> 60) as u8
+                } else {
+                    (state >> 56) as u8
+                };
+            }
+            raw[..4].copy_from_slice(&i32::MIN.to_le_bytes());
+            let block = encode_block(&raw, w).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(block[..4].try_into().unwrap()) as usize,
+                n
+            );
+            assert_eq!(hash(&block[16..]).to_le_bytes(), block[8..16]);
+            assert_eq!(decode_block(&block[16..], n, w).unwrap(), raw);
+        }
+    }
+    #[test]
+    fn budgets_stay_inside_hint() {
+        let (pool, part) = budgets(Some(1024), 36, 100_000);
+        assert!(pool.max(2 * part * 48) < 450 << 20);
+        assert!(part >= 400_000);
+        assert_eq!(budgets(Some(512), 1024, 60_000).1, 240_000);
+    }
+}

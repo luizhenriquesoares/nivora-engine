@@ -2,6 +2,7 @@
 use super::Result;
 mod group;
 mod refs;
+pub mod spill;
 mod stream;
 // Budget for packed leaves only. Leave room for index pages, the emitter,
 // decoder windows, OS allocator overhead and concurrent encoder state.
@@ -30,6 +31,7 @@ use std::{
 
 const BLOCK: usize = 100_000;
 const GRID: usize = 128;
+const DEEP: i32 = 14;
 // Consume pages incrementally during recursion instead of doubling large vectors.
 type Pool = std::sync::Mutex<Vec<Vec<u32>>>;
 #[derive(Default)]
@@ -105,6 +107,17 @@ impl Cloud {
         };
         let (x, y, z) = (axis(0), axis(1), axis(2));
         (x * GRID + y) * GRID + z
+    }
+    // Position on a 2^21 lattice per axis: the cell of every level up to 14
+    // is a shift away, so routing needs no floating point per level.
+    fn code(&self, b: &[u8]) -> u64 {
+        let factor = (1u64 << DEEP) as f64 * GRID as f64 / self.side;
+        let axis = |k: usize| {
+            let raw = i32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+            let x = (raw as f64 * self.scale[k] + self.offset[k] - self.low[k]) * factor;
+            (x as u64).min(((GRID as u64) << DEEP) - 1)
+        };
+        (axis(0) << 42) | (axis(1) << 21) | axis(2)
     }
     // Keep one representative per grid cell. Send every other point to exactly one child.
     fn split(
@@ -251,7 +264,7 @@ fn vlr(w: &mut impl Write, user: &str, id: u16, payload: &[u8], extended: bool) 
 }
 pub fn convert(
     input: &Path,
-    out: impl Write + Seek,
+    out: impl Durable,
     h: &las::Header,
     wkt: &str,
     limit: usize,
@@ -260,6 +273,7 @@ pub fn convert(
     shift: f64,
     compact: bool,
     subtree: usize,
+    spill: Option<spill::Config>,
 ) -> Result<()> {
     let n = h.number_of_points();
     let width = h.point_format().len() as usize;
@@ -460,58 +474,17 @@ pub fn convert(
         return Err("header size mismatch".into());
     }
     w.write_all(&[0; 8])?;
-    let mut table = ChunkTable::default();
-    let mut entries = Vec::new();
-    let mut pos = ptr + 8;
-    let mut total = 0u64;
-    let mut base = 0usize;
-    let mut emit = |cloud: &Cloud, nodes: &[Node]| -> Result<()> {
-        let origin = base;
-        let zip_ref = &zip;
-        let encode = |i: usize| -> std::result::Result<Vec<u8>, String> {
-            let node = &nodes[i];
-            let Some(c) = cache else {
-                return cloud.compress(node, zip_ref);
-            };
-            let name = format!("node-{}", origin + i);
-            if let Some(data) = c.load(&name).map_err(|e| e.to_string())? {
-                return Ok(data);
-            }
-            let data = cloud.compress(node, zip_ref)?;
-            c.save(&name, &data).map_err(|e| e.to_string())?;
-            Ok(data)
-        };
-        let budget = rayon::current_num_threads().min(12) * 7 * 1024 * 1024 / width;
-        ordered(nodes, budget, encode, |index, bytes| {
-            let node = &nodes[index];
-            if cache.is_some() {
-                if disk.is_some() {
-                    eprintln!("checkpoint cached_nodes={}", origin + index + 1)
-                } else {
-                    eprintln!("checkpoint nodes={}/{}", index + 1, nodes.len())
-                }
-            }
-            let payload = &bytes[8..];
-            let count = node.ids.len();
-            let entry = Entry {
-                key: node.key,
-                offset: pos,
-                byte_size: payload.len().try_into()?,
-                point_count: count.try_into()?,
-            };
-            let mut buf = [0; 32];
-            entry.write_le(&mut buf)?;
-            entries.extend_from_slice(&buf);
-            w.write_all(payload)?;
-            table.push(ChunkTableEntry {
-                point_count: count as u64,
-                byte_count: payload.len() as u64,
-            });
-            (pos, total) = advance(pos, total, payload.len(), count)?;
-            Ok(())
-        })?;
-        base += nodes.len();
-        Ok(())
+    let mut em = Emitter {
+        w,
+        zip: &zip,
+        table: ChunkTable::default(),
+        entries: Vec::new(),
+        pos: ptr + 8,
+        total: 0,
+        base: 0,
+        cache: if spill.is_some() { None } else { cache },
+        disk: disk.is_some(),
+        width,
     };
     let mut read_time = std::time::Duration::ZERO;
     let mut split_time = std::time::Duration::ZERO;
@@ -523,6 +496,25 @@ pub fn convert(
     } else {
         blocks
     };
+    if let Some(cfg) = spill {
+        spill::run(
+            cfg,
+            &mut cloud,
+            h,
+            blocks,
+            stride,
+            &read_batch,
+            &mut em,
+            &mut times,
+            &mut counts,
+            &mut read_time,
+            &mut split_time,
+        )?;
+        return em.close(
+            head, n, counts, times, center, half, side, ptr, start, read_time, split_time,
+        );
+    }
+    let mut emit = |cloud: &Cloud, nodes: &[Node]| em.emit(cloud, nodes);
     let mut root = disk.map(|dir| stream::Split::new(dir, VoxelKey::root(), n, compact));
     if let Some(tree) = root.as_mut() {
         tree.fuse_root(&cloud, subtree)?;
@@ -575,47 +567,238 @@ pub fn convert(
         split_time += now.elapsed();
         emit(&cloud, &nodes)?;
     }
-    if total != n {
-        return Err("partition lost points".into());
+    em.close(
+        head, n, counts, times, center, half, side, ptr, start, read_time, split_time,
+    )
+}
+
+pub trait Durable: Write + Seek {
+    fn sync(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
-    head.large_file.as_mut().unwrap().number_of_points_by_return = counts;
-    table.write_to(&mut w, &zip)?;
-    let evlr = w.stream_position()?;
-    vlr(&mut w, "copc", 1000, &entries, true)?;
-    head.evlr = Some(Evlr {
-        start_of_first_evlr: evlr,
-        number_of_evlrs: 1,
-    });
-    w.rewind()?;
-    head.write_to(&mut w)?;
-    let info = CopcInfo {
-        center,
-        halfsize: half,
-        spacing: side / GRID as f64,
-        root_hier_offset: evlr + 60,
-        root_hier_size: entries.len() as u64,
-        gpstime_min: times.0,
-        gpstime_max: times.1,
-    };
-    w.seek(SeekFrom::Start(375 + 54))?;
-    w.write_all(&info.write_le_bytes()?)?;
-    w.seek(SeekFrom::Start(ptr))?;
-    w.write_all(&pos.to_le_bytes())?;
-    w.flush()?;
-    eprintln!(
-        "read {:?}, index {:?}, encode {:?}, {} nodes",
-        read_time,
-        split_time,
-        start.elapsed().saturating_sub(read_time + split_time),
-        base
-    );
-    Ok(())
+    fn truncate(&mut self, _len: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Durable for File {
+    fn sync(&mut self) -> std::io::Result<()> {
+        fsync(self)
+    }
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.set_len(len)
+    }
+}
+impl Durable for &mut crate::replay::Counter {}
+
+// Plain fsync. On macOS the standard library escalates to F_FULLFSYNC,
+// which is far slower and not needed to survive a killed process.
+pub fn fsync(f: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn fsync(fd: i32) -> i32;
+        }
+        // SAFETY: the descriptor is open for the lifetime of the borrow.
+        if unsafe { fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        f.sync_data()
+    }
+}
+
+type Part = (las::PointData, (f64, f64), [u64; 15]);
+
+// Owns everything that is appended to the output in tree order.
+struct Emitter<'a, W: Durable> {
+    w: BufWriter<W>,
+    zip: &'a LazVlr,
+    table: ChunkTable,
+    entries: Vec<u8>,
+    pos: u64,
+    total: u64,
+    base: usize,
+    cache: Option<&'a crate::checkpoint::Cache>,
+    disk: bool,
+    width: usize,
+}
+impl<W: Durable> Emitter<'_, W> {
+    fn emit(&mut self, cloud: &Cloud, nodes: &[Node]) -> Result<()> {
+        self.emit_groups(&[(cloud, nodes)])
+    }
+    // Encode the nodes of several partitions as one ordered stream, so small
+    // partitions still fill every worker.
+    fn emit_groups(&mut self, groups: &[(&Cloud, &[Node])]) -> Result<()> {
+        let Self {
+            w,
+            zip,
+            table,
+            entries,
+            pos,
+            total,
+            base,
+            cache,
+            disk,
+            width,
+        } = self;
+        let flat: Vec<(&Cloud, &Node)> = groups
+            .iter()
+            .flat_map(|(c, nodes)| nodes.iter().map(move |n| (*c, n)))
+            .collect();
+        let weights: Vec<usize> = flat.iter().map(|(_, n)| n.ids.len()).collect();
+        let origin = *base;
+        let zip_ref: &LazVlr = zip;
+        let cache = *cache;
+        let encode = |i: usize| -> std::result::Result<Vec<u8>, String> {
+            let (cloud, node) = flat[i];
+            let Some(c) = cache else {
+                return cloud.compress(node, zip_ref);
+            };
+            let name = format!("node-{}", origin + i);
+            if let Some(data) = c.load(&name).map_err(|e| e.to_string())? {
+                return Ok(data);
+            }
+            let data = cloud.compress(node, zip_ref)?;
+            c.save(&name, &data).map_err(|e| e.to_string())?;
+            Ok(data)
+        };
+        let budget = rayon::current_num_threads().min(12) * 7 * 1024 * 1024 / *width;
+        ordered(&weights, budget, encode, |index, bytes| {
+            let node = flat[index].1;
+            if cache.is_some() {
+                if *disk {
+                    eprintln!("checkpoint cached_nodes={}", origin + index + 1)
+                } else {
+                    eprintln!("checkpoint nodes={}/{}", index + 1, flat.len())
+                }
+            }
+            let payload = &bytes[8..];
+            let count = node.ids.len();
+            let entry = Entry {
+                key: node.key,
+                offset: *pos,
+                byte_size: payload.len().try_into()?,
+                point_count: count.try_into()?,
+            };
+            let mut buf = [0; 32];
+            entry.write_le(&mut buf)?;
+            entries.extend_from_slice(&buf);
+            w.write_all(payload)?;
+            table.push(ChunkTableEntry {
+                point_count: count as u64,
+                byte_count: payload.len() as u64,
+            });
+            (*pos, *total) = advance(*pos, *total, payload.len(), count)?;
+            Ok(())
+        })?;
+        *base += flat.len();
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.w.flush()?;
+        self.w.get_mut().sync()?;
+        Ok(())
+    }
+    // Drop anything a previous attempt appended after the committed position.
+    fn rewind_to_start(&mut self) -> Result<()> {
+        self.w.flush()?;
+        self.w.get_mut().truncate(self.pos)?;
+        self.w.seek(SeekFrom::Start(self.pos))?;
+        Ok(())
+    }
+    fn restore(&mut self, p: &spill::Progress) -> Result<()> {
+        if p.entries.len() % 32 != 0 || p.entries.len() / 32 != p.base as usize || p.pos < self.pos
+        {
+            return Err("invalid output checkpoint".into());
+        }
+        let mut at = self.pos;
+        let mut total = 0u64;
+        for e in p.entries.chunks_exact(32) {
+            let size = i32::from_le_bytes(e[24..28].try_into()?) as u64;
+            let count = i32::from_le_bytes(e[28..32].try_into()?) as u64;
+            if u64::from_le_bytes(e[16..24].try_into()?) != at {
+                return Err("invalid output checkpoint".into());
+            }
+            self.table.push(ChunkTableEntry {
+                point_count: count,
+                byte_count: size,
+            });
+            at += size;
+            total += count;
+        }
+        if at != p.pos || total != p.total {
+            return Err("invalid output checkpoint".into());
+        }
+        self.entries = p.entries.clone();
+        self.base = p.base as usize;
+        self.pos = p.pos;
+        self.total = p.total;
+        self.rewind_to_start()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn close(
+        mut self,
+        mut head: Header,
+        n: u64,
+        counts: [u64; 15],
+        times: (f64, f64),
+        center: (f64, f64, f64),
+        half: f64,
+        side: f64,
+        ptr: u64,
+        start: std::time::Instant,
+        read_time: std::time::Duration,
+        split_time: std::time::Duration,
+    ) -> Result<()> {
+        if self.total != n {
+            return Err("partition lost points".into());
+        }
+        let w = &mut self.w;
+        head.large_file.as_mut().unwrap().number_of_points_by_return = counts;
+        self.table.write_to(&mut *w, self.zip)?;
+        let evlr = w.stream_position()?;
+        vlr(&mut *w, "copc", 1000, &self.entries, true)?;
+        let end = w.stream_position()?;
+        head.evlr = Some(Evlr {
+            start_of_first_evlr: evlr,
+            number_of_evlrs: 1,
+        });
+        w.rewind()?;
+        head.write_to(&mut *w)?;
+        let info = CopcInfo {
+            center,
+            halfsize: half,
+            spacing: side / GRID as f64,
+            root_hier_offset: evlr + 60,
+            root_hier_size: self.entries.len() as u64,
+            gpstime_min: times.0,
+            gpstime_max: times.1,
+        };
+        w.seek(SeekFrom::Start(375 + 54))?;
+        w.write_all(&info.write_le_bytes()?)?;
+        w.seek(SeekFrom::Start(ptr))?;
+        w.write_all(&self.pos.to_le_bytes())?;
+        w.flush()?;
+        w.get_mut().truncate(end)?;
+        eprintln!(
+            "read {:?}, index {:?}, encode {:?}, {} nodes",
+            read_time,
+            split_time,
+            start.elapsed().saturating_sub(read_time + split_time),
+            self.base
+        );
+        Ok(())
+    }
 }
 
 // A single writer drains slots in tree order while Rayon compresses later nodes.
 // Do not wait for the slowest lane of an entire batch before feeding new work.
 fn ordered(
-    nodes: &[Node],
+    nodes: &[usize],
     budget: usize,
     encode: impl Fn(usize) -> std::result::Result<Vec<u8>, String> + Sync,
     mut write: impl FnMut(usize, Vec<u8>) -> Result<()>,
@@ -628,7 +811,7 @@ fn ordered(
         for (i, node) in nodes.iter().enumerate() {
             while next < nodes.len() && pending.len() < 128 {
                 let j = next;
-                let weight = nodes[j].ids.len();
+                let weight = nodes[j];
                 if !pending.is_empty() && used + weight > budget {
                     break;
                 }
@@ -642,10 +825,35 @@ fn ordered(
             }
             let bytes = pending.pop_front().unwrap().recv()??;
             write(i, bytes)?;
-            used -= node.ids.len();
+            used -= *node;
         }
         Ok(())
     })
+}
+// Highest resident set size of this process so far, in bytes. Zero if unknown.
+pub fn peak_rss() -> u64 {
+    #[cfg(unix)]
+    {
+        // struct rusage: two timevals, then ru_maxrss as the first long.
+        let mut usage = [0i64; 18];
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut i64) -> i32;
+        }
+        // SAFETY: the buffer is at least as large as struct rusage on 64-bit Unix.
+        if unsafe { getrusage(0, usage.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        let rss = usage[4].max(0) as u64;
+        if cfg!(target_os = "macos") {
+            rss
+        } else {
+            rss * 1024
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 fn release_unused() {
     #[cfg(target_os = "macos")]
@@ -696,19 +904,14 @@ fn large_stream_accounting() {
 #[test]
 fn ordered_writes_survive_out_of_order_completion() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let nodes: Vec<_> = (0..300)
-        .map(|i| Node {
-            key: VoxelKey::root(),
-            ids: vec![0; if i == 155 { 30 } else { 1 }],
-        })
-        .collect();
+    let nodes: Vec<usize> = (0..300).map(|i| if i == 155 { 30 } else { 1 }).collect();
     let live = AtomicUsize::new(0);
     let mut committed = 0;
     ordered(
         &nodes,
         12,
         |i| {
-            let n = live.fetch_add(nodes[i].ids.len(), Ordering::SeqCst) + nodes[i].ids.len();
+            let n = live.fetch_add(nodes[i], Ordering::SeqCst) + nodes[i];
             assert!(n <= 12 || (i == 155 && n == 30));
             if i % 7 == 0 {
                 std::thread::yield_now()
@@ -718,7 +921,7 @@ fn ordered_writes_survive_out_of_order_completion() -> Result<()> {
         |i, bytes| {
             assert_eq!(i, committed);
             assert_eq!(bytes, i.to_le_bytes());
-            live.fetch_sub(nodes[i].ids.len(), Ordering::SeqCst);
+            live.fetch_sub(nodes[i], Ordering::SeqCst);
             committed += 1;
             Ok(())
         },
