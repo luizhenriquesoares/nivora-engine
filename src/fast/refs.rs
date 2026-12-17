@@ -113,3 +113,18 @@ fn ordinal_boundaries() -> Result<()> {
     assert!(put(&mut bytes, &mut last, 0).is_err());
     Ok(())
 }
+
+// Materialize only the ordinals charged to the current sibling group.
+pub(super) fn ordinals(file: File, count: u64, limit: u64) -> Result<Vec<u64>> {
+    let mut r = BufReader::with_capacity(256 * 1024, file);
+    let mut prev = 0;
+    let mut ids = Vec::with_capacity(usize::try_from(count)?);
+    for _ in 0..count {
+        let id = get(&mut r, &mut prev)?;
+        if id >= limit {
+            return Err("invalid source reference".into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}

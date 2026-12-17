@@ -29,7 +29,7 @@ pub(super) struct Split<'a> {
     deferred: Vec<u64>,
 }
 
-fn packed(h: &las::Header, bytes: Vec<u8>) -> Result<las::PointData> {
+pub(super) fn packed(h: &las::Header, bytes: Vec<u8>) -> Result<las::PointData> {
     Ok(las::PointDataBuilder::new()
         .for_header(h)
         .build_from_bytes(bytes)?)
@@ -218,7 +218,29 @@ impl<'a> Split<'a> {
                 children.push((key.child(i as u8)?, run.count, size, file));
             }
         }
-        for (child, len, size, mut file) in children {
+        let mut children = children.into_iter();
+        while !children.as_slice().is_empty() {
+            if compact {
+                let n = group::fanout(children.as_slice().iter().map(|x| x.1), subtree, c.width);
+                if n >= 2 {
+                    let start = Instant::now();
+                    let groups =
+                        group::gather(children.by_ref().take(n), h, c.width, stride, load, stats)?;
+                    *elapsed += start.elapsed();
+                    for (child, len, blocks) in groups {
+                        let start = Instant::now();
+                        c.blocks = blocks;
+                        let mut nodes = Vec::new();
+                        c.split(child, len, 0..u32::try_from(len)?, &mut nodes, true)?;
+                        *elapsed += start.elapsed();
+                        c.pool.lock().unwrap().clear();
+                        emit(c, &nodes)?;
+                        c.blocks.clear();
+                    }
+                    continue;
+                }
+            }
+            let (child, len, size, mut file) = children.next().unwrap();
             let start = Instant::now();
             let mut next =
                 (len > (subtree / c.width) as u64).then(|| Self::new(dir, child, len, compact));

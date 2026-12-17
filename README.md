@@ -1,4 +1,4 @@
-# Nivora Engine · v0.6.1 experimental
+# Nivora Engine · v0.7.0 experimental
 
 Nivora is a local Rust CLI that converts each LAS/LAZ 1.4 input into a single COPC file for spatial queries and progressive 3D viewing. It supports point formats 6–8 without waveform records.
 
@@ -15,6 +15,35 @@ target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1228 --resu
 The memory hint guides route selection and worker count. Actual peak RSS can exceed it. To resume an interrupted conversion, rerun the last command with the original input unchanged. If the file lacks a coordinate system, add `--wkt crs.wkt` to both commands. Nivora does not reproject coordinates.
 
 [Route selection, storage and recovery](docs/guide.md) · [Performance report](benchmark/perf061/Report.md)
+
+## Adaptive compact conversion · v0.7.0
+
+Compact mode now schedules adjacent octants together when their records and
+source indices fit the subtree budget. This avoids decoding shared blocks
+repeatedly. Use `--compact` to force this route for smaller inputs.
+
+**337 million points in one COPC, with 1,044 MiB peak RSS.** The largest
+single input was a synthetic 1.33 GB LAZ built from eight translated
+copies of the Anoeta survey (12.13 GB of decoded records).
+
+| Compact conversion | Previous build | v0.7.0 | v0.7 peak RSS |
+|---|---:|---:|---:|
+| Anoeta · 42.1M points | 6.26 s | 5.93 s | 811 MiB |
+| Anoeta mosaic · 337M points | 104.50 s | 93.15 s | 1,044 MiB |
+| Synthetic scattered tile · 4M points | 2.93 s | 0.95 s | 289 MiB |
+
+Median wall times against commit `6e766c8`, ten threads, three pairs for
+Anoeta and the scattered tile, two for the mosaic. Outputs matched after
+normalizing the LAS producer field. The 1.2 GiB target held in these tests.
+Grouping can increase memory use. Prefer automatic routing for small tiles.
+
+**Continuous USB test.** Repeated synthetic tiles reached 80.08 GB in
+9m 34s and 100.07 GB in 12m 08s with 341 MiB combined peak RSS.
+Each tile produced an independent COPC on internal storage. Throughput
+fell from 167.09 to 137.45 MB/s across sessions. These tiles used the
+in-memory route. A single 100 GB input remains untested.
+
+[Implementation and sources](benchmark/ooc/v07/design.md) · [Measurements and limitations](benchmark/ooc/v07/README.md)
 
 ## Barcelona benchmark · v0.6.1
 

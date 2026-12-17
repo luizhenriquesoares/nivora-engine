@@ -1,5 +1,6 @@
 //! Single-file COPC output. Global counts/offsets are u64. IDs are local to a bounded subtree.
 use super::Result;
+mod group;
 mod refs;
 mod stream;
 // Budget for packed leaves only. Leave room for index pages, the emitter,
