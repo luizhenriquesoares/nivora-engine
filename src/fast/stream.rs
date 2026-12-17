@@ -24,6 +24,9 @@ pub(super) struct Split<'a> {
     grid: Vec<u64>,
     keep: Vec<u8>,
     runs: [Option<Run>; 8],
+    // Only the root may fuse its children. No per-level memory multiplier.
+    fused: Option<Box<[Split<'a>; 8]>>,
+    deferred: Vec<u64>,
 }
 
 fn packed(h: &las::Header, bytes: Vec<u8>) -> Result<las::PointData> {
@@ -41,8 +44,51 @@ impl<'a> Split<'a> {
             count,
             grid: vec![0; GRID.pow(3) / 64],
             keep: vec![],
+            fused: None,
+            deferred: Vec::new(),
             runs: std::array::from_fn(|_| None),
         }
+    }
+    pub(super) fn fuse_root(&mut self, c: &Cloud, subtree: usize) -> Result<()> {
+        // For large compact jobs avoid materializing and rereading the entire first level.
+        // Bound sibling buffers independently of total point count.
+        if self.compact
+            && self.key.level == 0
+            && subtree >= 192 << 20
+            && self.count > 8 * (subtree / c.width) as u64
+            && c.limit * (c.width + 8) <= 6 << 20
+        {
+            let mut children: Vec<Self> = Vec::with_capacity(8);
+            for i in 0..8 {
+                let mut child = Self::new(self.dir, self.key.child(i)?, 0, true);
+                child.keep.reserve_exact(c.width * c.limit);
+                child.deferred.reserve_exact(c.limit);
+                children.push(child);
+            }
+            self.fused = Some(
+                children
+                    .into_boxed_slice()
+                    .try_into()
+                    .map_err(|_| "invalid fanout")?,
+            );
+        }
+        Ok(())
+    }
+    // A small leaf must keep all points, even when they collide. Defer the
+    // decision until the first overflow, then replay its prefix exactly once.
+    fn push_unknown(&mut self, c: &Cloud, point: &[u8], id: u64) -> Result<()> {
+        self.count += 1;
+        if self.count <= c.limit as u64 {
+            self.keep.extend_from_slice(point);
+            self.deferred.push(id);
+            return Ok(());
+        }
+        if !self.deferred.is_empty() {
+            let prefix = std::mem::replace(&mut self.keep, Vec::with_capacity(c.width * c.limit));
+            let ordinals = std::mem::take(&mut self.deferred);
+            self.feed(c, &prefix, ordinals.into_iter())?;
+        }
+        self.feed(c, point, std::iter::once(id))
     }
     pub(super) fn feed(
         &mut self,
@@ -66,6 +112,10 @@ impl<'a> Split<'a> {
                 self.keep.extend_from_slice(point);
             } else {
                 let oct = (cell >> 20) | ((cell >> 12) & 2) | ((cell >> 4) & 4);
+                if let Some(children) = &mut self.fused {
+                    children[oct].push_unknown(c, point, id)?;
+                    continue;
+                }
                 let slot = &mut self.runs[oct];
                 if slot.is_none() {
                     *slot = Some(Run {
@@ -97,6 +147,7 @@ impl<'a> Split<'a> {
         stride: usize,
         load: &impl Fn(Vec<usize>) -> Result<Vec<las::PointData>>,
         stats: &mut Stats,
+        subtree: usize,
     ) -> Result<()> {
         let start = Instant::now();
         let Self {
@@ -107,10 +158,19 @@ impl<'a> Split<'a> {
             grid,
             keep,
             runs,
+            fused,
+            deferred,
         } = self;
+        drop(deferred);
         drop(grid);
         let kept = keep.len() / c.width;
-        if kept == 0 || kept as u64 + runs.iter().flatten().map(|r| r.count).sum::<u64>() != count {
+        let fused_count = fused
+            .as_ref()
+            .map_or(0, |v| v.iter().map(|s| s.count).sum::<u64>());
+        if kept == 0
+            || kept as u64 + fused_count + runs.iter().flatten().map(|r| r.count).sum::<u64>()
+                != count
+        {
             return Err("invalid partition cardinality".into());
         }
         for block in keep.chunks(BLOCK * c.width) {
@@ -126,6 +186,25 @@ impl<'a> Split<'a> {
             }],
         )?;
         c.blocks.clear();
+        if let Some(children) = fused {
+            let mut occupied = [0u64; 8];
+            let mut children = *children;
+            for (i, s) in children.iter_mut().enumerate() {
+                for r in s.runs.iter_mut().flatten() {
+                    occupied[i] += r.file.stream_position()?;
+                }
+                stats.live += occupied[i];
+            }
+            stats.peak = stats.peak.max(stats.live);
+            for (s, bytes) in children.into_iter().zip(occupied) {
+                if s.count == 0 {
+                    continue;
+                }
+                stats.live -= bytes; // The child accounts for these files on entry.
+                s.drain(c, h, emit, elapsed, stride, load, stats, subtree)?;
+            }
+            return Ok(());
+        }
         // Seal all siblings before descending. Do not retain write buffers on the stack.
         let mut children = Vec::new();
         for (i, run) in runs.into_iter().enumerate() {
@@ -142,7 +221,7 @@ impl<'a> Split<'a> {
         for (child, len, size, mut file) in children {
             let start = Instant::now();
             let mut next =
-                (len > (SUBTREE / c.width) as u64).then(|| Self::new(dir, child, len, compact));
+                (len > (subtree / c.width) as u64).then(|| Self::new(dir, child, len, compact));
             if compact {
                 let mut window = refs::Window::new(file, len);
                 let mut tail = Vec::new();
@@ -198,16 +277,66 @@ impl<'a> Split<'a> {
             stats.live -= size;
             if let Some(split) = next {
                 *elapsed += start.elapsed();
-                split.drain(c, h, emit, elapsed, stride, load, stats)?;
+                split.drain(c, h, emit, elapsed, stride, load, stats, subtree)?;
             } else {
                 let local = u32::try_from(len)?;
                 let mut nodes = Vec::new();
-                c.split(child, local as usize, 0..local, &mut nodes)?;
+                c.split(child, local as usize, 0..local, &mut nodes, true)?;
                 *elapsed += start.elapsed();
+                c.pool.lock().unwrap().clear();
                 emit(c, &nodes)?;
                 c.blocks.clear();
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fused_branch_defers_leaf_and_preserves_ordinals() -> Result<()> {
+        let c = Cloud {
+            pool: Pool::default(),
+            blocks: vec![],
+            width: 36,
+            low: [0.; 3],
+            scale: [1.; 3],
+            offset: [0.; 3],
+            side: 128.,
+            limit: 3,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut root = Split::new(dir.path(), VoxelKey::root(), 6_000_000_000, true);
+        root.fuse_root(&c, 480 << 20)?;
+        let first = (1u64 << 32) + 7;
+        let mut bytes = vec![0; 4 * c.width];
+        for (i, p) in bytes.chunks_exact_mut(c.width).enumerate() {
+            p[14] = i as u8;
+        }
+        root.feed(&c, &bytes, first..)?;
+        let leaf = &root.fused.as_ref().unwrap()[0];
+        assert_eq!(leaf.keep, &bytes[c.width..]);
+        assert!(leaf.runs.iter().all(Option::is_none));
+        root.feed(&c, &bytes[..c.width], first + 4..)?;
+        let child = &mut root.fused.as_mut().unwrap()[0];
+        assert_eq!(child.keep, &bytes[c.width..2 * c.width]);
+        assert!(child.deferred.is_empty());
+        let run = child.runs[0].take().unwrap();
+        assert_eq!(run.count, 3);
+        let mut encoded = Vec::new();
+        let mut prev = 0;
+        for i in first + 2..=first + 4 {
+            refs::put(&mut encoded, &mut prev, i)?;
+        }
+        assert_eq!(encoded, run.file.buffer());
+        Ok(())
+    }
+    #[test]
+    fn subtree_budget_caps() {
+        assert_eq!(subtree_bytes(Some(1228), 42, 100000), 480 << 20);
+        assert!(subtree_bytes(Some(512), 36, 100000) < 192 << 20);
+        assert_eq!(subtree_bytes(Some(1228), 80, 100000), 192 << 20);
     }
 }

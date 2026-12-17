@@ -2,7 +2,18 @@
 use super::Result;
 mod refs;
 mod stream;
-pub const SUBTREE: usize = 192 * 1024 * 1024;
+// Budget for packed leaves only. Leave room for index pages, the emitter,
+// decoder windows, OS allocator overhead and concurrent encoder state.
+pub fn subtree_bytes(ram: Option<u64>, width: usize, limit: usize) -> usize {
+    let mib = ram.unwrap_or(1024).min(1228) as usize;
+    let target = (mib.saturating_sub(320) * 55 / 100).clamp(96, 480);
+    let target = if width > 64 || limit > 100_000 {
+        target.min(192)
+    } else {
+        target
+    };
+    target * 1024 * 1024
+}
 use copc_core::{CopcInfo, Entry, VoxelKey};
 use las::raw::{Header, header::Evlr};
 use laz::{
@@ -101,6 +112,7 @@ impl Cloud {
         len: usize,
         ids: impl Iterator<Item = u32>,
         nodes: &mut Vec<Node>,
+        dense: bool,
     ) -> Result<()> {
         if len <= self.limit {
             let mut leaf = Vec::with_capacity(len);
@@ -127,7 +139,7 @@ impl Cloud {
         };
         // Calculate grid coordinates in parallel but settle collisions in input order.
         // Bound the temporary keys by processing at most 32 blocks at a time.
-        if key.level == 0 && len >= 500_000 {
+        if dense && len >= 500_000 {
             let mut keys = vec![0u32; len.min(32 * BLOCK)];
             let mut id = 0;
             for batch in self.blocks.chunks(32) {
@@ -170,7 +182,7 @@ impl Cloud {
                     let mut branch = Vec::new();
                     if !c.is_empty() {
                         let child = key.child(i as u8).map_err(|e| e.to_string())?;
-                        self.split(child, c.len, c.ids(&self.pool), &mut branch)
+                        self.split(child, c.len, c.ids(&self.pool), &mut branch, false)
                             .map_err(|e| e.to_string())?;
                     }
                     Ok(branch)
@@ -180,7 +192,7 @@ impl Cloud {
         } else {
             for (i, c) in children.into_iter().enumerate() {
                 if !c.is_empty() {
-                    self.split(key.child(i as u8)?, c.len, c.ids(&self.pool), nodes)?
+                    self.split(key.child(i as u8)?, c.len, c.ids(&self.pool), nodes, false)?
                 }
             }
         }
@@ -246,6 +258,7 @@ pub fn convert(
     disk: Option<&Path>,
     shift: f64,
     compact: bool,
+    subtree: usize,
 ) -> Result<()> {
     let n = h.number_of_points();
     let width = h.point_format().len() as usize;
@@ -510,6 +523,9 @@ pub fn convert(
         blocks
     };
     let mut root = disk.map(|dir| stream::Split::new(dir, VoxelKey::root(), n, compact));
+    if let Some(tree) = root.as_mut() {
+        tree.fuse_root(&cloud, subtree)?;
+    }
     for first in (0..blocks).step_by(stride) {
         let now = std::time::Instant::now();
         let data = read_batch((first..(first + stride).min(blocks)).collect())?;
@@ -543,6 +559,7 @@ pub fn convert(
                     .collect())
             },
             &mut stats,
+            subtree,
         )?;
         eprintln!(
             "scratch_peak_bytes={} scratch_written_bytes={} reread_blocks={}",
@@ -551,7 +568,7 @@ pub fn convert(
     } else {
         let now = std::time::Instant::now();
         let mut nodes = Vec::new();
-        cloud.split(VoxelKey::root(), n as usize, 0..n as u32, &mut nodes)?;
+        cloud.split(VoxelKey::root(), n as usize, 0..n as u32, &mut nodes, true)?;
         cloud.pool.lock().unwrap().clear();
         release_unused();
         split_time += now.elapsed();
@@ -724,5 +741,58 @@ fn ordered_writes_survive_out_of_order_completion() -> Result<()> {
         .is_err()
     );
     assert_eq!(written, 5);
+    Ok(())
+}
+
+// Exercise the actual variable-size LASzip table codec at multi-billion
+// point cardinality. No point payload is encoded in this test.
+#[test]
+fn large_table_roundtrip() -> Result<()> {
+    for gb in [80u64, 100] {
+        let n = gb * 1_000_000_000 * 89_231_518 / 1_300_976_304;
+        let mut table = ChunkTable::default();
+        let mut points = 0u64;
+        let mut offset = 0u64;
+        let mut entries = Vec::new();
+        while points < n {
+            let count = (n - points).min(10_000 + points % 7919);
+            let bytes = count * 16;
+            let e = Entry {
+                key: VoxelKey::root(),
+                offset,
+                byte_size: bytes as i32,
+                point_count: count as i32,
+            };
+            let mut buf = [0u8; 32];
+            e.write_le(&mut buf)?;
+            entries.extend_from_slice(&buf);
+            table.push(ChunkTableEntry {
+                point_count: count,
+                byte_count: bytes,
+            });
+            (offset, points) = advance(offset, points, bytes as usize, count as usize)?;
+        }
+        let vlr = LazVlrBuilder::default()
+            .with_point_format(8, 4)?
+            .with_variable_chunk_size()
+            .build();
+        let mut buf = Vec::new();
+        table.write_to(&mut buf, &vlr)?;
+        let restored = ChunkTable::read(&mut Cursor::new(buf), true)?;
+        assert_eq!(restored.len(), table.len());
+        let mut pos = 0;
+        let mut total = 0;
+        for (i, entry) in entries.chunks_exact(32).enumerate() {
+            assert_eq!(u64::from_le_bytes(entry[16..24].try_into()?), pos);
+            pos += restored[i].byte_count;
+            total += restored[i].point_count;
+        }
+        assert_eq!((total, pos), (n, n * 16));
+        assert!(total > u32::MAX as u64);
+        println!(
+            "metadata only: {gb} GB estimate, {n} points, {} entries, {pos} logical bytes",
+            table.len()
+        );
+    }
     Ok(())
 }

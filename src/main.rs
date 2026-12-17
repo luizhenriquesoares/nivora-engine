@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--compact] [--ram-mib 1228] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--compact | --disk] [--ram-mib 1228] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact]";
 
 fn check(path: &Path, n: u64) -> Result<()> {
     let mut f = fs::File::open(path)?;
@@ -38,6 +38,7 @@ fn run() -> Result<()> {
         .map_or(1, usize::from)
         .min(256);
     let mut compact = false;
+    let mut disk_only = false;
     let mut args = env::args().skip(1);
     let action = args.next();
     let replay = action.as_deref() == Some("replay");
@@ -54,6 +55,10 @@ fn run() -> Result<()> {
     let (mut output, mut wkt, mut spill, mut size) = (None, None, None, 100000u32);
     while let Some(k) = args.next() {
         match k.as_str() {
+            "--disk" => {
+                disk_only = true;
+                continue;
+            }
             "--compact" => {
                 compact = true;
                 continue;
@@ -97,7 +102,7 @@ fn run() -> Result<()> {
     if size == 0 || !out.to_string_lossy().ends_with(".copc.laz") {
         return Err(HELP.into());
     }
-    if plan && reuse {
+    if (plan && reuse) || (compact && disk_only) {
         return Err(HELP.into());
     }
     if !replay && !plan && !reuse && out.try_exists()? {
@@ -153,14 +158,15 @@ fn run() -> Result<()> {
         let per_lane = 16 + block_mib + node_mib;
         threads = threads.min(((mib - 320) / per_lane).max(1) as usize);
         budget = budget.min((mib - 128).saturating_mul(4) / 5);
-        if record_bytes > budget.saturating_mul(1048576) {
+        if !disk_only && record_bytes > budget.saturating_mul(1048576) {
             compact = true;
         }
     }
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global()?;
-    let packed = !compact
+    let packed = !disk_only
+        && !compact
         && record_bytes <= budget.saturating_mul(1048576)
         && n <= u32::MAX as u64
         && h.version() == las::Version::new(1, 4);
@@ -174,10 +180,11 @@ fn run() -> Result<()> {
     } else {
         "disk"
     };
+    let subtree = fast::subtree_bytes(ram, fmt.len() as usize, size as usize);
     if plan {
         println!(
             "{}",
-            serde_json::json!({"global_index_bits":64,"subtree_record_budget":fast::SUBTREE,"engine":env!("CARGO_PKG_VERSION"),"points":n,"record_bytes":record_bytes,"packed_budget_mib":budget,"route":route,"node_size":size,"threads":rayon::current_num_threads()})
+            serde_json::json!({"global_index_bits":64,"subtree_record_budget":subtree,"engine":env!("CARGO_PKG_VERSION"),"points":n,"record_bytes":record_bytes,"packed_budget_mib":budget,"route":route,"node_size":size,"threads":rayon::current_num_threads()})
         );
         return Ok(());
     }
@@ -193,6 +200,7 @@ fn run() -> Result<()> {
             (!packed).then(|| spill.as_deref().unwrap_or(parent)),
             shift,
             compact,
+            subtree,
         )?;
         println!(
             "{}",
@@ -245,6 +253,7 @@ fn run() -> Result<()> {
         disk,
         0.,
         compact,
+        subtree,
     )?;
     if compact {
         let current = fs::metadata(&input)?;

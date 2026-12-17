@@ -1,0 +1,9 @@
+metadata only: 80 GB estimate, 5487049547 points, 392953 entries, 87792792752 logical bytes
+metadata only: 100 GB estimate, 6858811934 points, 491188 entries, 109740990944 logical bytes
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+PF6 extra=None OK, 200013 records, both routes
+PF7 extra=None OK, 200013 records, both routes
+PF8 extra=None OK, 200013 records, both routes
+PF8 extra=u4 OK, 200013 records, both routes
+PF7 extra=u2 OK, 200013 records, both routes

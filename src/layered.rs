@@ -1,5 +1,5 @@
 //! Read independent LASzip v3 chunks directly into final packed records.
-//! Specialize format 8 + four extra bytes. Other layouts use las::Reader.
+//! Share a single offset index across windows for standard 50k layered chunks.
 use crate::Result;
 
 // Keep each layer hot while retaining the per-point scanner channel.
@@ -11,18 +11,18 @@ use std::{
     path::Path,
 };
 
-pub struct Index(Vec<u64>);
+pub struct Index(Vec<u64>, usize, usize);
 impl Index {
     pub fn open(path: &Path, h: &las::Header) -> Result<Option<Self>> {
         let fmt = h.point_format();
-        if !fmt.is_compressed || fmt.len() != 42 || fmt.extra_bytes != 4 {
+        if !fmt.is_compressed || !matches!((fmt.to_u8()?, fmt.extra_bytes), (6..=8, 0) | (8, 4)) {
             return Ok(None);
         }
         let v = h.laz_vlr()?;
         if v.chunk_size() != 50000
             || v.items()
                 != LazVlrBuilder::default()
-                    .with_point_format(8, 4)?
+                    .with_point_format(fmt.to_u8()?, fmt.extra_bytes)?
                     .build()
                     .items()
         {
@@ -46,15 +46,25 @@ impl Index {
         if pos > f.get_ref().metadata()?.len() {
             return Err("truncated LAZ".into());
         }
-        Ok(Some(Self(offsets)))
+        Ok(Some(Self(
+            offsets,
+            fmt.len() as usize,
+            fmt.extra_bytes as usize,
+        )))
     }
     pub fn read(&self, file: &mut BufReader<File>, start: usize, len: usize) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; len * 42];
+        let mut bytes = vec![0; len * self.1];
         file.seek(SeekFrom::Start(self.0[start / 50000]))?;
-        for (j, out) in bytes.chunks_mut(50000 * 42).enumerate() {
+        for (j, out) in bytes.chunks_mut(50000 * self.1).enumerate() {
             let i = start / 50000 + j;
             let chunk = &mut *file;
-            decode(&mut *chunk, out)?;
+            match (self.1, self.2) {
+                (30, 0) => decode::<_, 30>(&mut *chunk, out)?,
+                (36, 0) => decode::<_, 36>(&mut *chunk, out)?,
+                (38, 0) => decode::<_, 38>(&mut *chunk, out)?,
+                (42, 4) => decode::<_, 42>(&mut *chunk, out)?,
+                _ => unreachable!(),
+            }
             if chunk.stream_position()? != self.0[i + 1] {
                 return Err("LAZ chunk boundary mismatch".into());
             }
@@ -62,40 +72,76 @@ impl Index {
         Ok(bytes)
     }
 }
-fn decode<R: Read + Seek>(src: &mut R, out: &mut [u8]) -> Result<()> {
+fn decode<R: Read + Seek, const W: usize>(src: &mut R, out: &mut [u8]) -> Result<()> {
     let mut xyz = LasPoint6Decompressor::default();
     let mut rgb = LasRGBDecompressor::default();
     let mut nir = LasNIRDecompressor::default();
     let mut extra = LasExtraByteDecompressor::new(4);
     let mut ctx = 0;
     xyz.init_first_point(src, &mut out[..30], &mut ctx)?;
-    rgb.init_first_point(src, &mut out[30..36], &mut ctx)?;
-    nir.init_first_point(src, &mut out[36..38], &mut ctx)?;
-    extra.init_first_point(src, &mut out[38..42], &mut ctx)?;
+    if W >= 36 {
+        rgb.init_first_point(src, &mut out[30..36], &mut ctx)?;
+    }
+    if W >= 38 {
+        nir.init_first_point(src, &mut out[36..38], &mut ctx)?;
+    }
+    if W >= 42 {
+        extra.init_first_point(src, &mut out[38..42], &mut ctx)?;
+    }
     let mut n = [0; 4];
     src.read_exact(&mut n)?;
-    if u32::from_le_bytes(n) as usize != out.len() / 42 {
+    if u32::from_le_bytes(n) as usize != out.len() / W {
         return Err("LAZ point count mismatch".into());
     }
     xyz.read_layers_sizes(src)?;
-    rgb.read_layers_sizes(src)?;
-    nir.read_layers_sizes(src)?;
-    extra.read_layers_sizes(src)?;
+    if W >= 36 {
+        rgb.read_layers_sizes(src)?;
+    }
+    if W >= 38 {
+        nir.read_layers_sizes(src)?;
+    }
+    if W >= 42 {
+        extra.read_layers_sizes(src)?;
+    }
     xyz.read_layers(src)?;
-    rgb.read_layers(src)?;
-    nir.read_layers(src)?;
-    extra.read_layers(src)?;
-    for block in out[42..].chunks_mut(42 * LAYER_BATCH) {
+    if W >= 36 {
+        rgb.read_layers(src)?;
+    }
+    if W >= 38 {
+        nir.read_layers(src)?;
+    }
+    if W >= 42 {
+        extra.read_layers(src)?;
+    }
+    for block in out[W..].chunks_mut(W * LAYER_BATCH) {
         let mut contexts = [0usize; LAYER_BATCH];
-        for (p, ctx) in block.chunks_exact_mut(42).zip(&mut contexts) {
+        for (p, ctx) in block.chunks_exact_mut(W).zip(&mut contexts) {
             LayeredFieldDecompressor::<R>::decompress_field_with(&mut xyz, &mut p[..30], ctx)?;
         }
-        for (p, ctx) in block.chunks_exact_mut(42).zip(&mut contexts) {
-            LayeredFieldDecompressor::<R>::decompress_field_with(&mut rgb, &mut p[30..36], ctx)?;
+        for (p, ctx) in block.chunks_exact_mut(W).zip(&mut contexts) {
+            if W >= 36 {
+                LayeredFieldDecompressor::<R>::decompress_field_with(
+                    &mut rgb,
+                    &mut p[30..36],
+                    ctx,
+                )?;
+            }
         }
-        for (p, ctx) in block.chunks_exact_mut(42).zip(&mut contexts) {
-            LayeredFieldDecompressor::<R>::decompress_field_with(&mut nir, &mut p[36..38], ctx)?;
-            LayeredFieldDecompressor::<R>::decompress_field_with(&mut extra, &mut p[38..], ctx)?;
+        for (p, ctx) in block.chunks_exact_mut(W).zip(&mut contexts) {
+            if W >= 38 {
+                LayeredFieldDecompressor::<R>::decompress_field_with(
+                    &mut nir,
+                    &mut p[36..38],
+                    ctx,
+                )?;
+            }
+            if W >= 42 {
+                LayeredFieldDecompressor::<R>::decompress_field_with(
+                    &mut extra,
+                    &mut p[38..],
+                    ctx,
+                )?;
+            }
         }
     }
     Ok(())
