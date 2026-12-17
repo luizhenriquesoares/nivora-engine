@@ -93,6 +93,39 @@ impl Grid {
     }
 }
 
+/// Small open-addressing set of non-negative keys, sized for one block.
+struct Seen {
+    table: Vec<u64>,
+    mask: usize,
+}
+
+impl Seen {
+    fn new(items: usize) -> Self {
+        let size = (items * 2).next_power_of_two().max(1024);
+        Self {
+            table: vec![0; size],
+            mask: size - 1,
+        }
+    }
+    /// Returns true when the key was not present. The table never fills: it
+    /// holds at most one key per point of the block.
+    #[inline]
+    fn insert(&mut self, key: u64) -> bool {
+        let stored = key + 1;
+        let mut at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & self.mask;
+        loop {
+            match self.table[at] {
+                0 => {
+                    self.table[at] = stored;
+                    return true;
+                }
+                found if found == stored => return false,
+                _ => at = (at + 1) & self.mask,
+            }
+        }
+    }
+}
+
 struct Inner {
     grid: Option<Grid>,
     children: [u32; 8],
@@ -519,7 +552,7 @@ impl Router {
         self.pending -= buf.capacity();
         self.begin_inner(i);
         for p in buf.chunks_exact(self.width) {
-            self.route(c, i, p, c.code(p))?;
+            self.route(c, i, p, c.code(p), false)?;
         }
         self.replay_time += now.elapsed();
         Ok(())
@@ -656,7 +689,7 @@ impl Router {
                 .collect::<std::result::Result<Vec<_>, String>>()?;
             for (block, codes) in raw {
                 for (p, &code) in block.chunks_exact(w).zip(&codes) {
-                    self.route(c, i, p, code)?;
+                    self.route(c, i, p, code, false)?;
                 }
             }
         }
@@ -671,12 +704,25 @@ impl Router {
         }
         Ok(())
     }
-    fn route(&mut self, c: &Cloud, mut i: usize, p: &[u8], code: u64) -> Result<()> {
+    // With `defer`, a point that reaches a partition is not appended: the
+    // partition is returned so the caller can append it in bulk, in order.
+    fn route(
+        &mut self,
+        c: &Cloud,
+        mut i: usize,
+        p: &[u8],
+        code: u64,
+        defer: bool,
+    ) -> Result<Option<u32>> {
         loop {
             let limit = self.limit as u64;
             let s = &mut self.slots[i];
             let Some(inner) = &mut s.inner else {
-                return self.push(c, i, p);
+                if defer {
+                    return Ok(Some(i as u32));
+                }
+                self.push(c, i, p)?;
+                return Ok(None);
             };
             let cell = if s.key.level <= DEEP {
                 let shift = (DEEP - s.key.level) as u32;
@@ -694,7 +740,7 @@ impl Router {
                     }
                     self.grid_peak = self.grid_peak.max(self.grids);
                     self.store(i, p);
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             let oct = (cell >> 20) | ((cell >> 12) & 2) | ((cell >> 4) & 4);
@@ -711,43 +757,200 @@ impl Router {
     // A saturated node only forwards. A node that still picks representatives
     // forwards every point whose cell is already taken: bits are never cleared,
     // so that outcome cannot change. The result is a prefix of the final path.
-    fn walk(&self, code: u64) -> u32 {
+    //
+    // `seen` holds the (node, cell) pairs where an earlier point of the same
+    // piece of a block stopped. Once that earlier point has been routed, the cell is
+    // taken or the node is saturated, so a later point is forwarded either
+    // way: only the first point per free cell needs the serial path.
+    //
+    // The second value is the number of leading bits per axis that decided
+    // the outcome when the point was forwarded all the way to a partition:
+    // any later point of the piece with the same leading bits ends in the
+    // same partition. It is zero when the point stopped at an inner node.
+    fn walk(&self, code: u64, seen: &mut Seen) -> (u32, u32) {
         let mut i = 0usize;
+        let mut bits = 0;
         loop {
             let s = &self.slots[i];
             let Some(inner) = &s.inner else {
-                return i as u32;
+                return (i as u32, bits.max(s.key.level as u32));
             };
             if s.key.level > DEEP {
-                return i as u32;
+                return (i as u32, 0);
             }
             let shift = (DEEP - s.key.level) as u32;
             let axis = |at: u32| ((code >> at >> shift) & 127) as usize;
             let (x, y, z) = (axis(42), axis(21), axis(0));
             if let Some(grid) = &inner.grid {
                 let cell = (x * GRID + y) * GRID + z;
-                if !grid.get(cell) {
-                    return i as u32;
+                if !grid.get(cell) && seen.insert((i as u64) << 21 | cell as u64) {
+                    return (i as u32, 0);
                 }
+                bits = s.key.level as u32 + 7;
             }
             let child = inner.children[x >> 6 | (y >> 6) << 1 | (z >> 6) << 2];
             if child == NONE {
-                return i as u32;
+                return (i as u32, 0);
             }
             i = child as usize;
         }
     }
-    pub(super) fn feed(
-        &mut self,
-        c: &Cloud,
-        bytes: &[u8],
-        codes: &[u64],
-        starts: &[u32],
-    ) -> Result<()> {
-        for ((p, &code), &start) in bytes.chunks_exact(self.width).zip(codes).zip(starts) {
-            self.route(c, start as usize, p, code)?;
+    /// Route one batch of decoded blocks.
+    ///
+    /// Only points that may still be picked as a representative by an inner
+    /// node need the serial, order-dependent path. Every other point already
+    /// knows its partition from the read-only descent, so the appends, which
+    /// are most of the work, run in parallel with one task per partition.
+    /// Each partition still receives its points in stream order, and inner
+    /// nodes still see theirs in stream order, so the result is the same as
+    /// routing point by point.
+    pub(super) fn feed(&mut self, c: &Cloud, blocks: &[(&[u8], &[u64])]) -> Result<()> {
+        let w = self.width;
+        let frozen = &*self;
+        // Key = partition << 32 | index in block. `serial` holds the points
+        // that stopped at an inner node, with that node.
+        // Pieces are much smaller than a block so that fast cores take more
+        // of them than slow cores.
+        const PIECE: usize = 16_384;
+        let mut walked: Vec<(Vec<u64>, Vec<(u32, u32)>)> = blocks
+            .par_iter()
+            .map(|(_, codes)| {
+                let pieces: Vec<(Vec<u64>, Vec<(u32, u32)>)> = codes
+                    .par_chunks(PIECE)
+                    .enumerate()
+                    .map(|(n, codes)| {
+                        let mut keys = Vec::with_capacity(codes.len());
+                        let mut serial = Vec::new();
+                        let mut seen = Seen::new(codes.len());
+                        // Scanners emit neighbours together: remember the
+                        // last partition and the code bits that led to it.
+                        let (mut last, mut mask, mut part) = (0u64, 0u64, 0u32);
+                        for (k, &code) in codes.iter().enumerate() {
+                            let k = n * PIECE + k;
+                            if mask != 0 && (code ^ last) & mask == 0 {
+                                keys.push((part as u64) << 32 | k as u64);
+                                continue;
+                            }
+                            let (at, bits) = frozen.walk(code, &mut seen);
+                            if bits == 0 {
+                                mask = 0;
+                                serial.push((k as u32, at));
+                            } else {
+                                let top = ((1u64 << bits) - 1) << (21 - bits);
+                                (last, mask, part) = (code, top << 42 | top << 21 | top, at);
+                                keys.push((at as u64) << 32 | k as u64);
+                            }
+                        }
+                        (keys, serial)
+                    })
+                    .collect();
+                let mut keys = Vec::with_capacity(codes.len());
+                let mut serial = Vec::new();
+                for (k, s) in pieces {
+                    keys.extend(k);
+                    serial.extend(s);
+                }
+                (keys, serial)
+            })
+            .collect();
+        for ((bytes, codes), (keys, serial)) in blocks.iter().zip(&mut walked) {
+            for &(k, at) in serial.iter() {
+                let k = k as usize;
+                let p = &bytes[k * w..(k + 1) * w];
+                if let Some(part) = self.route(c, at as usize, p, codes[k], true)? {
+                    keys.push((part as u64) << 32 | k as u64);
+                }
+            }
+            self.seen += codes.len() as u64;
         }
-        self.seen += codes.len() as u64;
+        // Group each block by partition; within a partition, block order.
+        let runs: Vec<Vec<(u32, u32, u32)>> = walked
+            .par_iter_mut()
+            .map(|(keys, _)| {
+                keys.sort_unstable();
+                let mut runs = Vec::new();
+                let mut from = 0;
+                while from < keys.len() {
+                    let part = (keys[from] >> 32) as u32;
+                    let to = from + keys[from..].partition_point(|&k| (k >> 32) as u32 == part);
+                    runs.push((part, from as u32, to as u32));
+                    from = to;
+                }
+                runs
+            })
+            .collect();
+        let mut all: Vec<(u32, u32, u32, u32)> = runs
+            .iter()
+            .enumerate()
+            .flat_map(|(b, runs)| {
+                runs.iter()
+                    .map(move |&(part, from, to)| (part, b as u32, from, to))
+            })
+            .collect();
+        all.sort_unstable();
+        let mut tasks: Vec<(usize, &mut Slot, &[(u32, u32, u32, u32)])> = Vec::new();
+        let mut rest = all.as_slice();
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if rest.is_empty() {
+                break;
+            }
+            if rest[0].0 as usize != i {
+                continue;
+            }
+            let n = rest.partition_point(|r| r.0 as usize == i);
+            tasks.push((i, slot, &rest[..n]));
+            rest = &rest[n..];
+        }
+        let walked = &walked;
+        let done: Vec<(usize, isize, Vec<Vec<u8>>)> = tasks
+            .into_par_iter()
+            .map(|(i, s, runs)| {
+                let mut delta = 0isize;
+                let mut retired = Vec::new();
+                for &(_, b, from, to) in runs {
+                    let bytes = blocks[b as usize].0;
+                    let keys = &walked[b as usize].0[from as usize..to as usize];
+                    for &key in keys {
+                        let k = key as u32 as usize;
+                        if s.buf.len() + w > s.buf.capacity() {
+                            let old = s.buf.capacity();
+                            let goal = (s.buf.len() + w).max(old * 2).clamp(64 * w, FLUSH * w);
+                            s.buf.reserve_exact(goal - s.buf.len());
+                            delta += (s.buf.capacity() - old) as isize;
+                        }
+                        s.buf.extend_from_slice(&bytes[k * w..(k + 1) * w]);
+                        if s.buf.len() >= FLUSH * w {
+                            delta -= s.buf.capacity() as isize;
+                            retired.push(std::mem::take(&mut s.buf));
+                            s.flushed = true;
+                        }
+                    }
+                    s.count += keys.len() as u64;
+                }
+                (i, delta, retired)
+            })
+            .collect();
+        for (i, delta, retired) in &done {
+            self.pending = (self.pending as isize + delta) as usize;
+            let _ = (i, retired);
+        }
+        let mut due = Vec::new();
+        for (i, _, retired) in done {
+            for buf in retired {
+                self.ready.push((i, buf));
+            }
+            if self.slots[i].count > self.slots[i].trigger {
+                due.push(i);
+            }
+        }
+        if self.pending > self.room() {
+            self.evict();
+        }
+        // Splits wait for the end of the batch. The partition replays its
+        // records in order through the new inner node, so nothing changes.
+        for i in due {
+            self.grow(c, i)?;
+        }
         Ok(())
     }
     fn flush_all(&mut self) -> Result<()> {
@@ -1125,6 +1328,8 @@ pub(super) fn run<W: Durable>(
                 now.elapsed().as_millis()
             );
         }
+        // One block per worker in each batch.
+        let stride = stride.min(rayon::current_num_threads()).max(1);
         let load = |from: usize| -> std::result::Result<Vec<(Part, Vec<u64>)>, String> {
             let parts =
                 read((from..(from + stride).min(blocks)).collect()).map_err(|e| e.to_string())?;
@@ -1141,68 +1346,82 @@ pub(super) fn run<W: Durable>(
                 })
                 .collect())
         };
-        let now = Instant::now();
-        let mut batch = if first < blocks {
-            load(first)?
-        } else {
-            Vec::new()
-        };
-        *read_time += now.elapsed();
-        while first < blocks {
-            let next = first + stride;
-            let now = Instant::now();
-            let current = std::mem::take(&mut batch);
-            for ((_, t, c), _) in &current {
-                *times = (times.0.min(t.0), times.1.max(t.1));
-                for i in 0..15 {
-                    counts[i] += c[i]
+        // The reader runs ahead on its own thread: one batch being decoded and
+        // one waiting. Decoding therefore continues through the serial
+        // stretches of routing, and a slow router or disk stops the reader
+        // after two batches instead of growing memory.
+        // Two readers take alternate batches, so two batches are always being
+        // decoded: a worker on a fast core that finishes its block finds
+        // another one instead of waiting for the slow cores at a barrier.
+        //
+        // Decoding has its own pool. Its tasks are long, and in a shared pool
+        // they left the router, which has many short tasks, running on little
+        // more than one thread while finished readers waited for it.
+        let decoders = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let decoders = &decoders;
+        let load = &load;
+        let start = first;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut rx = Vec::new();
+            for lane in 0..2 {
+                let (tx, lane_rx) = std::sync::mpsc::sync_channel(0);
+                rx.push(lane_rx);
+                scope.spawn(move || {
+                    for from in (start..blocks).step_by(stride).skip(lane).step_by(2) {
+                        let batch = decoders.install(|| load(from));
+                        if tx.send(batch).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            // Dropping the receivers on any exit unblocks and ends the readers.
+            let rx = rx;
+            let mut turn = 0;
+            while first < blocks {
+                let now = Instant::now();
+                let current = rx[turn % 2].recv().map_err(|_| "reader stopped")??;
+                turn += 1;
+                *read_time += now.elapsed();
+                let now = Instant::now();
+                for ((_, t, c), _) in &current {
+                    *times = (times.0.min(t.0), times.1.max(t.1));
+                    for i in 0..15 {
+                        counts[i] += c[i]
+                    }
+                }
+                let jobs = router.take_staged();
+                // Compressing what the previous batch retired overlaps with
+                // routing the current batch.
+                let (written, fed) = rayon::join(
+                    || write_jobs(&jobs, width),
+                    || -> std::result::Result<(), String> {
+                        let views: Vec<(&[u8], &[u64])> = current
+                            .iter()
+                            .map(|((b, _, _), codes)| (b.raw_bytes(), codes.as_slice()))
+                            .collect();
+                        router.feed(shared, &views).map_err(|e| e.to_string())
+                    },
+                );
+                router.settle(written?);
+                drop(jobs);
+                fed?;
+                router.boundary(shared)?;
+                router.stage();
+                *split_time += now.elapsed();
+                first = (first + stride).min(blocks);
+                if router.cfg.state.is_some() && last.elapsed() >= interval && first < blocks {
+                    router.flush_all()?;
+                    router.save(1, first, *times, counts, None)?;
+                    eprintln!("checkpoint blocks={}/{}", first.min(blocks), blocks);
+                    last = Instant::now();
                 }
             }
-            let jobs = router.take_staged();
-            // Three things overlap: decoding the next batch, compressing what the
-            // previous batch retired, and routing the current batch.
-            let (ahead, (written, fed)) = rayon::join(
-                || {
-                    if next < blocks {
-                        load(next)
-                    } else {
-                        Ok(Vec::new())
-                    }
-                },
-                || {
-                    rayon::join(
-                        || write_jobs(&jobs, width),
-                        || -> std::result::Result<(), String> {
-                            let frozen = &router;
-                            let starts: Vec<Vec<u32>> = current
-                                .par_iter()
-                                .map(|(_, codes)| codes.iter().map(|&c| frozen.walk(c)).collect())
-                                .collect();
-                            for (((b, _, _), codes), starts) in current.iter().zip(&starts) {
-                                router
-                                    .feed(shared, b.raw_bytes(), codes, starts)
-                                    .map_err(|e| e.to_string())?;
-                            }
-                            Ok(())
-                        },
-                    )
-                },
-            );
-            router.settle(written?);
-            drop(jobs);
-            fed?;
-            batch = ahead?;
-            router.boundary(shared)?;
-            router.stage();
-            *split_time += now.elapsed();
-            first = next;
-            if router.cfg.state.is_some() && last.elapsed() >= interval && first < blocks {
-                router.flush_all()?;
-                router.save(1, first, *times, counts, None)?;
-                eprintln!("checkpoint blocks={}/{}", first.min(blocks), blocks);
-                last = Instant::now();
-            }
-        }
+            Ok(())
+        })?;
         // Free the whole buffer pool before the second pass needs its memory.
         router.flush_all()?;
         if router.cfg.state.is_some() {

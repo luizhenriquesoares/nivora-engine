@@ -83,6 +83,49 @@ Normalized SHA-256 (`normhash.py`), equal for v0.7 and v0.8:
 * Mosaic ×8 `498faa827449f5b9d2f398e410b34b02e5b427fcd5d48abf4ae595aa482cf470`
 * Mosaic ×56 `534637481397ea84749c626eab220bd96dfc867b71998ca909a02a4b332a99e4` (v0.7 run confirmed)
 
+### Follow-up: idle time in the first pass
+
+Per-thread sampling showed workers idle 30% of the first pass and 12% of
+the second. Three changes, all with identical output:
+
+* The reader moved to its own threads and its own pool: two lanes decode
+  alternate batches, one block per worker. In a shared pool the long decode
+  tasks left the router running on about one thread.
+* Appends run in parallel, one task per partition. Only the first point of
+  a block piece that reaches a free cell of an inner node takes the serial
+  path (39% of points before, 5% after).
+* The descent reuses the previous point's partition when the code bits
+  that decided it are equal.
+
+| Mosaic ×8, alternating runs with pauses | Before | After |
+|---|---:|---:|
+| Wall time, three runs each | 31.0, 35.5, 32.8 s | 28.0, 28.2, 29.6 s |
+| Median | 32.8 s | 28.2 s (−14%) |
+| First pass, median | 18.6 s | 15.2 s (−18%) |
+| Peak RSS | 726 to 748 MiB | 729 to 748 MiB |
+
+| Mosaic ×56, back to back | Before | After (two runs) |
+|---|---:|---:|
+| Wall time | 291.6 s | 297.3 s, 280.7 s |
+| First pass | 170.7 s | 140.6 s, 125.2 s |
+| Second pass | 120.9 s | 156.8 s, 155.5 s |
+| Peak RSS | 811 MiB | 741 MiB, 776 MiB |
+
+At the larger size the total did not improve: the first pass got faster and
+the second pass, whose code did not change, got slower by about the same
+amount. The slowdown did not reproduce on the ×8 mosaic, even with the
+buffer pool shrunk to a sixth. The untested explanation is thermal: the
+machine has no fan, and a busier first pass leaves less headroom for the
+second. This needs a machine with stable cooling to settle. The 269.9 s
+in the table above was measured earlier on a cooler machine with the
+previous build.
+
+**Interleaved arithmetic decoders: no gain.** Decoding two chunks in
+lockstep, alternating points, in one thread reached 9.46M points/s against
+9.42M sequentially (three rounds, 10M points, Anoeta). The per-point chains
+are longer than the reorder window, and the separate layers of a point
+already overlap. The experiment was removed.
+
 ### Interruption tests
 
 All with `--resume --checkpoint-secs 3`, process ended with `kill -9`.
