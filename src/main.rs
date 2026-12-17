@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--compact | --disk] [--ram-mib 1228] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--partition | --compact | --disk] [--ram-mib 1024] [--checkpoint-secs 15] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]";
 
 fn check(path: &Path, n: u64) -> Result<()> {
     let mut f = fs::File::open(path)?;
@@ -39,6 +39,8 @@ fn run() -> Result<()> {
         .min(256);
     let mut compact = false;
     let mut disk_only = false;
+    let mut partition = false;
+    let mut interval = 15u64;
     let mut args = env::args().skip(1);
     let action = args.next();
     let replay = action.as_deref() == Some("replay");
@@ -63,6 +65,10 @@ fn run() -> Result<()> {
                 compact = true;
                 continue;
             }
+            "--partition" => {
+                partition = true;
+                continue;
+            }
             "--plan" => {
                 plan = true;
                 continue;
@@ -85,6 +91,7 @@ fn run() -> Result<()> {
             "--packed-mib" => budget = v.parse()?,
             "--threads" => threads = v.parse()?,
             "--ram-mib" => ram = Some(v.parse()?),
+            "--checkpoint-secs" => interval = v.parse()?,
             "--wkt" => wkt = Some(fs::read_to_string(v)?),
             "--spill-dir" => spill = Some(PathBuf::from(v)),
             "--node-size" => size = v.parse()?,
@@ -102,7 +109,7 @@ fn run() -> Result<()> {
     if size == 0 || !out.to_string_lossy().ends_with(".copc.laz") {
         return Err(HELP.into());
     }
-    if (plan && reuse) || (compact && disk_only) {
+    if (plan && reuse) || compact as u8 + disk_only as u8 + partition as u8 > 1 {
         return Err(HELP.into());
     }
     if !replay && !plan && !reuse && out.try_exists()? {
@@ -158,8 +165,10 @@ fn run() -> Result<()> {
         let per_lane = 16 + block_mib + node_mib;
         threads = threads.min(((mib - 320) / per_lane).max(1) as usize);
         budget = budget.min((mib - 128).saturating_mul(4) / 5);
-        if !disk_only && record_bytes > budget.saturating_mul(1048576) {
-            compact = true;
+        // Inputs above the packed budget take the single-pass partition route.
+        // Choose --compact instead when temporary disk space is scarce.
+        if !disk_only && !compact && record_bytes > budget.saturating_mul(1048576) {
+            partition = true;
         }
     }
     rayon::ThreadPoolBuilder::new()
@@ -167,6 +176,7 @@ fn run() -> Result<()> {
         .build_global()?;
     let packed = !disk_only
         && !compact
+        && !partition
         && record_bytes <= budget.saturating_mul(1048576)
         && n <= u32::MAX as u64
         && h.version() == las::Version::new(1, 4);
@@ -175,21 +185,53 @@ fn run() -> Result<()> {
     }
     let route = if packed {
         "memory"
+    } else if partition {
+        "partition"
     } else if compact {
         "compact"
     } else {
         "disk"
     };
     let subtree = fast::subtree_bytes(ram, fmt.len() as usize, size as usize);
+    let (pool, part) = fast::spill::budgets(ram, fmt.len() as usize, size as usize);
+    // Test hooks: shrink the budgets so small inputs exercise every path.
+    let hook = |name: &str, v: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(v)
+    };
+    let (pool, part) = (
+        hook("NIVORA_POOL_BYTES", pool),
+        hook("NIVORA_PARTITION_POINTS", part),
+    );
+    if partition && part > u32::MAX as usize / 2 {
+        return Err("partition budget too large".into());
+    }
+    let scratch = |dir: PathBuf, state: Option<PathBuf>, signature: [u8; 32]| fast::spill::Config {
+        dir,
+        state,
+        signature,
+        pool,
+        part,
+        interval: std::time::Duration::from_secs(interval),
+    };
     if plan {
         println!(
             "{}",
-            serde_json::json!({"global_index_bits":64,"subtree_record_budget":subtree,"engine":env!("CARGO_PKG_VERSION"),"points":n,"record_bytes":record_bytes,"packed_budget_mib":budget,"route":route,"node_size":size,"threads":rayon::current_num_threads()})
+            serde_json::json!({"global_index_bits":64,"subtree_record_budget":subtree,"partition_points":part,"buffer_pool_bytes":pool,"engine":env!("CARGO_PKG_VERSION"),"points":n,"record_bytes":record_bytes,"packed_budget_mib":budget,"route":route,"node_size":size,"threads":rayon::current_num_threads()})
         );
         return Ok(());
     }
     if replay {
         let mut sink = replay::Counter::default();
+        let dir = partition
+            .then(|| {
+                tempfile::Builder::new()
+                    .prefix(".nivora-partitions-")
+                    .tempdir_in(spill.as_deref().unwrap_or(parent))
+            })
+            .transpose()?;
         fast::convert(
             &input,
             &mut sink,
@@ -201,12 +243,28 @@ fn run() -> Result<()> {
             shift,
             compact,
             subtree,
+            dir.as_ref()
+                .map(|d| scratch(d.path().to_owned(), None, [0; 32])),
         )?;
         println!(
             "{}",
             serde_json::json!({"points":n,"output_bytes":sink.len,"shift_x":shift,"route":route})
         );
         return Ok(());
+    }
+    if partition && resume {
+        return resume_partition(
+            &input,
+            &out,
+            parent,
+            spill.as_deref(),
+            h,
+            crs,
+            size,
+            ram,
+            start,
+            &scratch,
+        );
     }
     let mut cache = None;
     let job = if reuse {
@@ -243,6 +301,13 @@ fn run() -> Result<()> {
         .tempfile_in(cache.as_ref().map_or(parent, |c| c.dir.as_path()))?
         .into_temp_path();
     let disk = (!packed).then(|| spill.as_deref().unwrap_or(parent));
+    let dir = partition
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix(".nivora-partitions-")
+                .tempdir_in(spill.as_deref().unwrap_or(parent))
+        })
+        .transpose()?;
     fast::convert(
         &input,
         fs::File::create(&temp)?,
@@ -254,7 +319,10 @@ fn run() -> Result<()> {
         0.,
         compact,
         subtree,
+        dir.as_ref()
+            .map(|d| scratch(d.path().to_owned(), None, [0; 32])),
     )?;
+    drop(dir);
     if compact {
         let current = fs::metadata(&input)?;
         if original.len() != current.len() || original.modified()? != current.modified()? {
@@ -282,6 +350,118 @@ fn run() -> Result<()> {
     } else {
         temp.persist_noclobber(&out)?;
     }
+    println!(
+        "{n} points, {bytes} bytes, {:.3} s",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+// Resumable single-pass conversion. Partitions, progress and the partial
+// output live in the checkpoint directory until the result is published.
+#[allow(clippy::too_many_arguments)]
+fn resume_partition(
+    input: &Path,
+    out: &Path,
+    parent: &Path,
+    spill: Option<&Path>,
+    h: &las::Header,
+    crs: &str,
+    size: u32,
+    ram: Option<u64>,
+    start: Instant,
+    scratch: &dyn Fn(PathBuf, Option<PathBuf>, [u8; 32]) -> fast::spill::Config,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let n = h.number_of_points();
+    let mut lock_path = out.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock.try_lock()
+        .map_err(|e| format!("cannot lock destination: {e}"))?;
+    let key = serde_json::json!({"engine":env!("CARGO_PKG_VERSION"),"input":reuse::fingerprint(input)?,"wkt_sha256":format!("{:x}",Sha256::digest(crs.as_bytes())),"node_size":size,"route":"partition","ram_mib":ram});
+    let ckpt = out.with_extension("laz.checkpoints");
+    if out.try_exists()? && !ckpt.try_exists()? {
+        return Err("destination already exists".into());
+    }
+    let cache = checkpoint::Cache::open(out, parent, &key)?;
+    let name = out.file_name().ok_or(HELP)?.to_string_lossy().into_owned();
+    let dir = match spill {
+        Some(d) => d.join(format!("{name}.partitions")),
+        None => cache.dir.clone(),
+    };
+    let clean = |cache: &checkpoint::Cache| -> std::io::Result<()> {
+        for d in [&dir, &cache.dir] {
+            if !d.try_exists()? {
+                continue;
+            }
+            for entry in fs::read_dir(d)? {
+                let p = entry?.path();
+                let f = p.file_name().unwrap().to_string_lossy().into_owned();
+                if f.strip_prefix("s-")
+                    .is_some_and(|s| s.parse::<u32>().is_ok())
+                    || ["state", "state.tmp", "out.partial", "done", "manifest.json"]
+                        .contains(&f.as_str())
+                {
+                    fs::remove_file(p)?;
+                }
+            }
+            fs::remove_dir(d)?;
+        }
+        Ok(())
+    };
+    let done = cache.dir.join("done");
+    let partial = cache.dir.join("out.partial");
+    if out.try_exists()? {
+        // Published earlier. Only the cleanup was interrupted.
+        if !done.is_file() {
+            return Err("destination already exists".into());
+        }
+        check(out, n)?;
+        clean(&cache)?;
+        println!("reused completed output: {n} points");
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)?;
+    if !done.is_file() {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&partial)?;
+        fast::convert(
+            input,
+            file,
+            h,
+            crs,
+            size as usize,
+            None,
+            Some(parent),
+            0.,
+            false,
+            0,
+            Some(scratch(
+                dir.clone(),
+                Some(cache.dir.join("state")),
+                cache.signature(),
+            )),
+        )?;
+        check(&partial, n)?;
+        fast::fsync(&fs::File::open(&partial)?)?;
+        let marker = fs::File::create(&done)?;
+        fast::fsync(&marker)?;
+    }
+    let bytes = fs::metadata(&partial)?.len();
+    fs::rename(&partial, out)?;
+    fast::fsync(&fs::File::open(parent)?)?;
+    clean(&cache)?;
+    drop(lock);
+    let _ = fs::remove_file(&lock_path);
     println!(
         "{n} points, {bytes} bytes, {:.3} s",
         start.elapsed().as_secs_f64()

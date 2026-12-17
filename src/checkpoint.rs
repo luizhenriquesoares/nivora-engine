@@ -61,6 +61,9 @@ impl Cache {
             nodes: AtomicUsize::new(0),
         })
     }
+    pub fn signature(&self) -> [u8; 32] {
+        self.signature
+    }
     fn sum(&self, name: &str, data: &[u8]) -> [u8; 32] {
         Sha256::new()
             .chain_update(self.signature)

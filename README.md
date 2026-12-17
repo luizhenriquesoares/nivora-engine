@@ -1,4 +1,4 @@
-# Nivora Engine · v0.7.0 experimental
+# Nivora Engine · v0.8.0 experimental
 
 Nivora is a local Rust CLI that converts each LAS/LAZ 1.4 input into a single COPC file for spatial queries and progressive 3D viewing. It supports point formats 6–8 without waveform records.
 
@@ -8,13 +8,56 @@ Build the CLI, preview the processing route, then run the conversion with the sa
 
 ```sh
 cargo build --release --locked
-target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1228 --plan
-target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1228 --resume
+target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1024 --plan
+target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1024 --resume
 ```
 
-The memory hint guides route selection and worker count. Actual peak RSS can exceed it. To resume an interrupted conversion, rerun the last command with the original input unchanged. If the file lacks a coordinate system, add `--wkt crs.wkt` to both commands. Nivora does not reproject coordinates.
+The memory hint guides route selection, buffer sizes and worker count. It is a budget the engine plans for, not an enforced ceiling. To resume an interrupted conversion, rerun the last command with the original input unchanged. If the file lacks a coordinate system, add `--wkt crs.wkt` to both commands. Nivora does not reproject coordinates.
 
 [Route selection, storage and recovery](docs/guide.md) · [Performance report](benchmark/perf061/Report.md)
+
+## Partitioned conversion · v0.8.0
+
+Large inputs now take a new route: the source is decoded once, points are
+routed into adaptive spatial partitions on scratch storage, and each
+partition is then indexed and encoded in memory. It replaces the compact
+route as the default whenever `--ram-mib` is set and the input does not fit
+in memory. `--partition` forces it.
+
+**2.36 billion points from one LAZ into one COPC in 4 min 30 s, with
+856 MiB peak RSS.** The input was a single synthetic 9.34 GB LAZ built from
+56 translated copies of the Anoeta survey (84.9 GB of decoded 36-byte
+records). MacBook Air M4, ten threads, internal SSD, `--ram-mib 1024`.
+
+| One LAZ to one COPC | v0.7.0 compact | v0.8.0 partition | v0.8 peak RSS |
+|---|---:|---:|---:|
+| Anoeta · 42.1M points · 0.17 GB LAZ | 7.79 s | 3.83 s | 546 MiB |
+| Anoeta mosaic · 337M points · 1.33 GB LAZ | 97.3 s | 39.4 s | 745 MiB |
+| Anoeta mosaic · 2,358M points · 9.34 GB LAZ | 765.4 s | 269.9 s | 856 MiB |
+
+Single runs. v0.7 used `--ram-mib 1228`, its documented setting; v0.8 used
+`--ram-mib 1024`. Every v0.8 output is byte-identical to the v0.7 output
+after normalizing the LAS producer field.
+
+**What was not measured.** No 80 GB LAZ was converted: the test machine had
+about 30 GB of free storage. At the throughput of the largest run
+(8.7 million points per second), a LAZ with 80 GB of compressed data at this
+density, about 20 billion points, is *estimated* at 35 to 40 minutes on this
+laptop, with roughly 105 GB of scratch and a 90 GB output. That is an
+extrapolation, not a result, and it misses the 20 minute goal. The time is
+bounded by LAZ decoding and encoding, which already use every core. Memory
+stays inside the budget by design: buffers, partitions and the density
+sample have fixed sizes, and only small per-partition metadata grows with
+the input.
+
+**Crash recovery.** With `--resume`, progress is checkpointed every
+15 seconds (`--checkpoint-secs`). After `kill -9` the same command continues
+from the last checkpoint in either pass. Five consecutive kills on the
+337M-point input and a kill in the second pass of a 2.02 billion point
+input both finished with byte-identical output. A damaged checkpoint is
+detected by its checksum and the conversion restarts from the beginning.
+
+[Design, measurements and limitations](benchmark/v08/README.md)
 
 ## Adaptive compact conversion · v0.7.0
 
