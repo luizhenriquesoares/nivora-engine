@@ -28,6 +28,8 @@ impl Cache {
             let mut f = fs::File::create(tmp.path().join("manifest.json"))?;
             serde_json::to_writer(&mut f, &manifest)?;
             f.sync_all()?;
+            // Windows refuses to move a directory while a file inside is open.
+            drop(f);
             fs::rename(tmp.path(), &dir)?;
         } else {
             if !dir.symlink_metadata()?.is_dir() {
