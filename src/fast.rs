@@ -855,7 +855,52 @@ pub fn peak_rss() -> u64 {
         0
     }
 }
-fn release_unused() {
+// Resident set size of this process now, in bytes. Zero if unknown.
+pub fn current_rss() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // mach_task_basic_info: virtual_size, resident_size, resident_size_max,
+        // user_time, system_time (two u32 each), policy, suspend_count.
+        #[repr(C)]
+        struct Info {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            times: [u32; 4],
+            policy: i32,
+            suspend_count: i32,
+        }
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(task: u32, flavor: i32, info: *mut Info, count: *mut u32) -> i32;
+        }
+        const MACH_TASK_BASIC_INFO: i32 = 20;
+        let mut info = std::mem::MaybeUninit::<Info>::zeroed();
+        let mut count = (std::mem::size_of::<Info>() / 4) as u32;
+        // SAFETY: the buffer matches mach_task_basic_info and count is in u32 units.
+        let ok = unsafe {
+            task_info(mach_task_self_, MACH_TASK_BASIC_INFO, info.as_mut_ptr(), &mut count)
+        };
+        if ok != 0 {
+            return 0;
+        }
+        // SAFETY: task_info succeeded and filled the structure.
+        unsafe { info.assume_init() }.resident_size
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Second field of statm: resident pages.
+        std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map_or(0, |pages| pages * 4096)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
+}
+pub(crate) fn release_unused() {
     #[cfg(target_os = "macos")]
     {
         // Return free pages held by the macOS allocator between disjoint phases.

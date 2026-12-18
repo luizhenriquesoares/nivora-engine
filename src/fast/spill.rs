@@ -32,6 +32,10 @@ pub struct Config {
     /// Largest partition, in points, that the second pass loads at once.
     pub part: usize,
     pub interval: Duration,
+    /// Resident memory ceiling in bytes (`--ram-mib`). When set, the first
+    /// pass reads the process's resident size after every batch and shrinks
+    /// the buffer pool before the ceiling is reached.
+    pub ram: Option<usize>,
 }
 
 pub fn budgets(ram: Option<u64>, width: usize, limit: usize) -> (usize, usize) {
@@ -152,6 +156,15 @@ pub(super) struct Router {
     limit: usize,
     slots: Vec<Slot>,
     pending: usize,
+    /// Retired buffers not yet on disk count against the pool as well:
+    /// waiting (`queued`), grouped into jobs (`staged`) or being written.
+    queued: usize,
+    staged_bytes: usize,
+    writing: usize,
+    /// Share of the pool the governor currently allows, 1/2 to 1.
+    squeeze: f64,
+    squeeze_min: f64,
+    rss_peak: usize,
     ready: Vec<(usize, Vec<u8>)>,
     staged: Vec<Job>,
     todo: Vec<usize>,
@@ -436,6 +449,12 @@ impl Router {
             limit,
             slots: Vec::new(),
             pending: 0,
+            queued: 0,
+            staged_bytes: 0,
+            writing: 0,
+            squeeze: 1.0,
+            squeeze_min: 1.0,
+            rss_peak: 0,
             ready: Vec::new(),
             staged: Vec::new(),
             todo: Vec::new(),
@@ -576,16 +595,16 @@ impl Router {
     }
     /// Buffer bytes allowed once the occupancy grids have taken their share.
     fn room(&self) -> usize {
-        self.cfg
-            .pool
-            .saturating_sub(self.grids)
-            .max(self.cfg.pool / 4)
+        let pool = (self.cfg.pool as f64 * self.squeeze) as usize;
+        let held = self.grids + self.queued + self.staged_bytes + self.writing;
+        pool.saturating_sub(held).max(pool / 8)
     }
     fn retire(&mut self, i: usize) {
         let buf = std::mem::take(&mut self.slots[i].buf);
         self.pending -= buf.capacity();
         if !buf.is_empty() {
             self.slots[i].flushed = true;
+            self.queued += buf.capacity();
             self.ready.push((i, buf));
         }
     }
@@ -615,6 +634,7 @@ impl Router {
             .enumerate()
             .map(|(k, job)| (job.slot, k))
             .collect();
+        self.staged_bytes += std::mem::take(&mut self.queued);
         for (i, raw) in std::mem::take(&mut self.ready) {
             let k = *at.entry(i).or_insert_with(|| {
                 self.staged.push(Job {
@@ -628,6 +648,7 @@ impl Router {
         }
     }
     fn settle(&mut self, written: Vec<(usize, u64)>) {
+        self.writing = 0;
         for (i, bytes) in written {
             let s = &mut self.slots[i];
             s.disk += bytes;
@@ -642,7 +663,7 @@ impl Router {
     // Synchronous flush of everything retired so far. Batch boundaries only.
     fn write_ready(&mut self) -> Result<()> {
         self.stage();
-        let jobs = std::mem::take(&mut self.staged);
+        let jobs = self.take_staged();
         let written = write_jobs(&jobs, self.width)?;
         self.settle(written);
         Ok(())
@@ -937,6 +958,7 @@ impl Router {
         let mut due = Vec::new();
         for (i, _, retired) in done {
             for buf in retired {
+                self.queued += buf.capacity();
                 self.ready.push((i, buf));
             }
             if self.slots[i].count > self.slots[i].trigger {
@@ -959,7 +981,37 @@ impl Router {
         }
         self.write_ready()
     }
+    /// Keep resident memory under the ceiling. Called between batches, when
+    /// nothing is being written: above 85% of the ceiling the pool shrinks to
+    /// half at most, the buffers leave for disk at once and free pages go
+    /// back to the system; below 70% the pool grows back slowly. Shrinking
+    /// further only fragments scratch: decode buffers, not the pool, dominate
+    /// at that point, and the thread count already accounts for them.
+    /// Only block sizes on scratch change, never the output.
+    fn govern(&mut self) -> Result<()> {
+        let Some(ram) = self.cfg.ram else {
+            return Ok(());
+        };
+        let rss = current_rss() as usize;
+        self.rss_peak = self.rss_peak.max(rss);
+        if rss == 0 {
+            return Ok(());
+        }
+        if rss > ram / 100 * 85 {
+            self.squeeze = (self.squeeze * 0.7).max(0.5);
+            self.squeeze_min = self.squeeze_min.min(self.squeeze);
+            if self.pending > self.room() {
+                self.evict();
+            }
+            self.write_ready()?;
+            release_unused();
+        } else if rss < ram / 100 * 70 {
+            self.squeeze = (self.squeeze * 1.15).min(1.0);
+        }
+        Ok(())
+    }
     fn take_staged(&mut self) -> Vec<Job> {
+        self.writing += std::mem::take(&mut self.staged_bytes);
         std::mem::take(&mut self.staged)
     }
     fn save(
@@ -1239,14 +1291,16 @@ impl Router {
     pub(super) fn finish(&self) {
         let inner = self.slots.iter().filter(|s| s.inner.is_some()).count();
         eprintln!(
-            "scratch_peak_bytes={} scratch_written_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={}",
+            "scratch_peak_bytes={} scratch_written_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
             self.peak,
             self.written,
             self.slots.len(),
             inner,
             self.grid_peak,
             self.replayed,
-            self.replay_time.as_millis()
+            self.replay_time.as_millis(),
+            self.squeeze_min,
+            self.rss_peak >> 20
         );
     }
 }
@@ -1411,6 +1465,7 @@ pub(super) fn run<W: Durable>(
                 fed?;
                 router.boundary(shared)?;
                 router.stage();
+                router.govern()?;
                 *split_time += now.elapsed();
                 first = (first + stride).min(blocks);
                 if router.cfg.state.is_some() && last.elapsed() >= interval && first < blocks {

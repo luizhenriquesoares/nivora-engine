@@ -162,7 +162,9 @@ fn run() -> Result<()> {
         }
         let block_mib = (fmt.len() as u64 * 100000).div_ceil(1048576);
         let node_mib = (fmt.len() as u64 * size as u64).div_ceil(1048576);
-        let per_lane = 16 + block_mib + node_mib;
+        // Measured on the partition route: about 22 MiB of resident memory per
+        // decoding thread (batches in flight, routing keys, compression).
+        let per_lane = 16 + 2 * (block_mib + node_mib);
         threads = threads.min(((mib - 320) / per_lane).max(1) as usize);
         budget = budget.min((mib - 128).saturating_mul(4) / 5);
         // Inputs above the packed budget take the single-pass partition route.
@@ -215,6 +217,7 @@ fn run() -> Result<()> {
         pool,
         part,
         interval: std::time::Duration::from_secs(interval),
+        ram: ram.map(|mib| mib as usize * 1024 * 1024),
     };
     if plan {
         println!(
@@ -470,7 +473,14 @@ fn resume_partition(
 }
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            // Read by tests and benchmarks that check the --ram-mib ceiling.
+            let peak = fast::peak_rss();
+            if peak > 0 {
+                eprintln!("peak_rss_mib={}", peak >> 20);
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("nivora: {e}");
             ExitCode::FAILURE
