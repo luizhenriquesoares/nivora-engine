@@ -1091,7 +1091,7 @@ impl Router {
         drop(f);
         std::fs::rename(&tmp, &path)?;
         if let Some(dir) = path.parent() {
-            fsync(&File::open(dir)?)?;
+            sync_dir(dir)?;
         }
         // Only now is it safe to drop files the previous state still referenced.
         for file in std::mem::take(&mut self.garbage) {

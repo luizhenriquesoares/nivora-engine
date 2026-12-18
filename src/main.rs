@@ -1,6 +1,8 @@
+mod bench;
 mod checkpoint;
 mod fast;
 mod layered;
+mod mosaic;
 mod replay;
 mod reuse;
 use std::{
@@ -11,7 +13,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--partition | --compact | --disk] [--ram-mib 1024] [--checkpoint-secs 15] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--partition | --compact | --disk] [--ram-mib 1024] [--checkpoint-secs 15] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]\nnivora bench [INPUT.laz] [--size-gb N] [--ram-mib 1024] [--work DIR] [--wkt FILE] [--no-kill] [--no-untwine] [--yes]";
 
 fn check(path: &Path, n: u64) -> Result<()> {
     let mut f = fs::File::open(path)?;
@@ -41,7 +43,22 @@ fn run() -> Result<()> {
     let mut disk_only = false;
     let mut partition = false;
     let mut interval = 15u64;
-    let mut args = env::args().skip(1);
+    // A copy named nivora-bench always runs the benchmark, so it works from
+    // a double click and takes the bench options directly.
+    let all: Vec<String> = env::args().skip(1).collect();
+    let named_bench = env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().contains("bench")))
+        .unwrap_or(false);
+    if all.first().map(String::as_str) == Some("bench") {
+        return bench::run(&all[1..]);
+    }
+    // The benchmark starts its conversions through this same executable.
+    let subcommand = matches!(all.first().map(String::as_str), Some("convert" | "replay"));
+    if named_bench && !subcommand {
+        return bench::run(&all);
+    }
+    let mut args = all.into_iter();
     let action = args.next();
     let replay = action.as_deref() == Some("replay");
     match action.as_deref() {
@@ -461,7 +478,7 @@ fn resume_partition(
     }
     let bytes = fs::metadata(&partial)?.len();
     fs::rename(&partial, out)?;
-    fast::fsync(&fs::File::open(parent)?)?;
+    fast::sync_dir(parent)?;
     clean(&cache)?;
     drop(lock);
     let _ = fs::remove_file(&lock_path);
@@ -472,11 +489,12 @@ fn resume_partition(
     Ok(())
 }
 fn main() -> ExitCode {
-    match run() {
+    let code = match run() {
         Ok(()) => {
             // Read by tests and benchmarks that check the --ram-mib ceiling.
             let peak = fast::peak_rss();
-            if peak > 0 {
+            let converted = matches!(env::args().nth(1).as_deref(), Some("convert" | "replay"));
+            if peak > 0 && converted {
                 eprintln!("peak_rss_mib={}", peak >> 20);
             }
             ExitCode::SUCCESS
@@ -485,5 +503,14 @@ fn main() -> ExitCode {
             eprintln!("nivora: {e}");
             ExitCode::FAILURE
         }
+    };
+    // Keep a double-clicked console window open until the user has read it.
+    if cfg!(windows)
+        && env::args().len() == 1
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        eprint!("Press Enter to close. ");
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
+    code
 }

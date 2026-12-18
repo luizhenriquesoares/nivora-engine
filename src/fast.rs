@@ -611,6 +611,20 @@ pub fn fsync(f: &File) -> std::io::Result<()> {
     }
 }
 
+/// Make a rename inside `dir` durable. Unix syncs the directory entry;
+/// Windows cannot open a directory as a file and commits renames itself.
+pub fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fsync(&File::open(dir)?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 type Part = (las::PointData, (f64, f64), [u64; 15]);
 
 // Owns everything that is appended to the output in tree order.
@@ -850,9 +864,51 @@ pub fn peak_rss() -> u64 {
             rss * 1024
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win::memory().map_or(0, |m| m.peak_working_set_size as u64)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
+    }
+}
+#[cfg(windows)]
+pub(crate) mod win {
+    /// PROCESS_MEMORY_COUNTERS from psapi.h.
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Counters {
+        pub cb: u32,
+        pub page_fault_count: u32,
+        pub peak_working_set_size: usize,
+        pub working_set_size: usize,
+        pub quota_peak_paged_pool_usage: usize,
+        pub quota_paged_pool_usage: usize,
+        pub quota_peak_non_paged_pool_usage: usize,
+        pub quota_non_paged_pool_usage: usize,
+        pub pagefile_usage: usize,
+        pub peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    /// Memory counters of a process handle (this process when None).
+    pub fn memory_of(handle: Option<isize>) -> Option<Counters> {
+        let mut c = Counters {
+            cb: std::mem::size_of::<Counters>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the pseudo-handle or caller's handle is valid; c has the declared size.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(handle.unwrap_or_else(|| GetCurrentProcess()), &mut c, c.cb)
+        };
+        (ok != 0).then_some(c)
+    }
+    pub fn memory() -> Option<Counters> {
+        memory_of(None)
     }
 }
 // Resident set size of this process now, in bytes. Zero if unknown.
@@ -879,7 +935,12 @@ pub fn current_rss() -> u64 {
         let mut count = (std::mem::size_of::<Info>() / 4) as u32;
         // SAFETY: the buffer matches mach_task_basic_info and count is in u32 units.
         let ok = unsafe {
-            task_info(mach_task_self_, MACH_TASK_BASIC_INFO, info.as_mut_ptr(), &mut count)
+            task_info(
+                mach_task_self_,
+                MACH_TASK_BASIC_INFO,
+                info.as_mut_ptr(),
+                &mut count,
+            )
         };
         if ok != 0 {
             return 0;
@@ -895,7 +956,11 @@ pub fn current_rss() -> u64 {
             .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
             .map_or(0, |pages| pages * 4096)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        win::memory().map_or(0, |m| m.working_set_size as u64)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         0
     }
