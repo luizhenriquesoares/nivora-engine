@@ -354,7 +354,7 @@ fn run() -> Result<()> {
     if let Some(job) = job.as_ref() {
         let receipt = job.prepare(&temp, parent)?;
         if let Some(c) = &cache {
-            fs::File::open(&temp)?.sync_all()?;
+            fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
             let mut pending = tempfile::Builder::new()
                 .prefix(".nivora-tmp-")
                 .tempfile_in(&c.dir)?;
@@ -472,7 +472,7 @@ fn resume_partition(
             )),
         )?;
         check(&partial, n)?;
-        fast::fsync(&fs::File::open(&partial)?)?;
+        fast::fsync(&fs::OpenOptions::new().write(true).open(&partial)?)?;
         let marker = fs::File::create(&done)?;
         fast::fsync(&marker)?;
     }

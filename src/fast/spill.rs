@@ -1026,7 +1026,7 @@ impl Router {
             return Ok(());
         };
         for file in std::mem::take(&mut self.dirty) {
-            match File::open(self.path(file)) {
+            match OpenOptions::new().write(true).open(self.path(file)) {
                 Ok(f) => fsync(&f)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
