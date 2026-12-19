@@ -1,77 +1,115 @@
-# Nivora Engine · v0.8.0 experimental
+# Nivora Engine
 
-Nivora is a local Rust CLI that converts each LAS/LAZ 1.4 input into a single COPC file for spatial queries and progressive 3D viewing. It supports point formats 6–8 without waveform records.
+**Fast, memory-budgeted conversion of LAS/LAZ point clouds to COPC, on a laptop.**
+
+Nivora is a Rust command-line tool that turns one LAS/LAZ 1.4 file into one
+[Cloud Optimized Point Cloud](https://copc.io) (COPC) for spatial queries and
+progressive 3D viewing. It converts inputs far larger than RAM under a memory
+budget, survives `kill -9` without losing work, and writes byte-identical
+output on every run.
+
+> **Status:** v0.8.0, experimental. Point formats 6, 7 and 8 without waveform
+> records. No reprojection.
+
+![Nivora Engine v0.8: from LAZ to COPC](docs/architecture.png)
+
+## Contents
+
+- [Highlights](#highlights)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [How it works](#how-it-works)
+- [Performance](#performance)
+- [Reliability](#reliability)
+- [Limitations](#limitations)
+- [Documentation](#documentation)
+- [Earlier results](#earlier-results)
+- [Data credits](#data-credits)
+
+## Highlights
+
+| | |
+|---|---|
+| **Scale** | 21.7 billion points, 86 GB LAZ, into one 97 GB COPC |
+| **Speed** | 2.36 billion points in 4 min 30 s on a MacBook Air M4 |
+| **Memory** | 856 MiB peak RSS for that run with `--ram-mib 1024` |
+| **Recovery** | `--resume` continues after `kill -9` in either pass, with byte-identical output |
+| **Determinism** | The same input and options give the same COPC, also after interruptions |
+| **Portability** | One binary for macOS, Linux and Windows; NEON on ARM |
 
 ## Quick start
 
-Build the CLI, preview the processing route, then run the conversion with the same memory hint.
-
 ```sh
 cargo build --release --locked
+
+# Show the route the engine would take, then convert.
 target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1024 --plan
 target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1024 --resume
 ```
 
-The memory hint guides route selection, buffer sizes and worker count. It is a budget the engine plans for, not an enforced ceiling. To resume an interrupted conversion, rerun the last command with the original input unchanged. If the file lacks a coordinate system, add `--wkt crs.wkt` to both commands. Nivora does not reproject coordinates.
+If the input has no coordinate system, add `--wkt crs.wkt` to both commands.
+To resume an interrupted conversion, run the same command again with the
+input unchanged. Prebuilt Windows, macOS and Linux archives come from the
+[build workflow](.github/workflows/release.yml).
 
-[Route selection, storage and recovery](docs/guide.md) · [Performance report](benchmark/perf061/Report.md)
+## Usage
 
-## Benchmark on your own machine
+```text
+nivora convert INPUT.laz --output OUT.copc.laz [options]
+nivora bench [INPUT.laz] [--size-gb N] [--ram-mib 1024] [--work DIR] [--no-kill] [--yes]
+nivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]
+```
 
-`nivora bench tile.laz --size-gb 80 --ram-mib 1024` replicates a LAZ tile
-into a large input, converts it under the memory ceiling, kills and resumes
-the conversion, validates the COPC and writes `report.html`. A copy of the
+| Option | Purpose |
+|---|---|
+| `--ram-mib N` | Memory budget (at least 512). Picks the route and sizes buffers, partitions and workers. A planning budget, not an enforced ceiling. |
+| `--resume` | Checkpoint progress and continue after an interruption. |
+| `--checkpoint-secs N` | Seconds between checkpoints (default 15). |
+| `--plan` | Print the chosen route and budgets, convert nothing. |
+| `--reuse` | Verify a completed result instead of converting again. |
+| `--wkt FILE` | Coordinate system for inputs that lack one. |
+| `--spill-dir DIR` | Where scratch partitions go (default: next to the output). |
+| `--fast-spill-dir DIR`, `--fast-spill-gib N` | Put up to N GiB (default 8) of scratch on a faster drive, keeping 4 GiB free there. |
+| `--threads N` | Limit the worker pool. |
+| `--node-size N` | Maximum points per COPC node (default 100,000). |
+| `--partition`, `--compact`, `--disk` | Force a route instead of the automatic choice. |
+
+### Routes
+
+| Route | When | Trade-off |
+|---|---|---|
+| Memory | The input fits the budget | Fastest, no scratch |
+| Partition (v0.8) | Default for large inputs with `--ram-mib` | Decodes once, about 1.3x the LAZ size in scratch |
+| Compact | `--compact`, little free disk | Smallest scratch, rereads the source |
+| Disk | `--disk`, plenty of disk | Whole records on scratch files |
+
+### Benchmark your own machine
+
+`nivora bench tile.laz --size-gb 80 --ram-mib 1024` replicates a LAZ tile into
+a large input, converts it under the memory budget, kills and resumes the
+conversion, validates the COPC and writes `report.html`. A copy of the
 program named `nivora-bench` (or `nivora-bench.exe`) does the same on a
-double click. Prebuilt Windows, macOS and Linux archives come from the
-[build workflow](.github/workflows/release.yml). [Guide](docs/bench.md) ·
-[Memory-first comparison with untwine and PDAL](benchmark/ram/README.md)
+double click. See the [benchmark guide](docs/bench.md).
 
-## Partitioned conversion · v0.8.0
+## How it works
 
-Large inputs now take a new route: the source is decoded once, points are
-routed into adaptive spatial partitions on scratch storage, and each
-partition is then indexed and encoded in memory. It replaces the compact
-route as the default whenever `--ram-mib` is set and the input does not fit
-in memory. `--partition` forces it.
+The partition route, used for inputs larger than memory, makes two passes.
 
-**2.36 billion points from one LAZ into one COPC in 4 min 30 s, with
-856 MiB peak RSS.** The input was a single synthetic 9.34 GB LAZ built from
-56 translated copies of the Anoeta survey (84.9 GB of decoded 36-byte
-records). MacBook Air M4, ten threads, internal SSD, `--ram-mib 1024`.
+1. **Input.** LAZ chunks are decoded in parallel, one per core, layer by layer.
+2. **Pass 1, route.** Morton codes of a thin sample plan the octree. Every point
+   is routed to one spatial partition; inner nodes keep occupancy grids. At the
+   seal the grids are dropped and a checkpoint is written.
+3. **Scratch.** Partition blocks are delta-coded (XYZ, GPS time, colour),
+   transposed into byte planes in 16x16 NEON tiles, compressed with zstd and
+   appended to a sequential log of 256 MiB segments, optionally split across
+   two drives.
+4. **Pass 2, build.** Partitions are read back in octree order, sampled into
+   nodes of up to 100,000 points and encoded to LAZ, one node per core.
+5. **Output.** A single writer commits nodes in order. The hierarchy is kept in
+   an append-only entry log with a SHA-256 and streamed into the COPC at close.
 
-| One LAZ to one COPC | v0.7.0 compact | v0.8.0 partition | v0.8 peak RSS |
-|---|---:|---:|---:|
-| Anoeta · 42.1M points · 0.17 GB LAZ | 7.79 s | 3.83 s | 546 MiB |
-| Anoeta mosaic · 337M points · 1.33 GB LAZ | 97.3 s | 39.4 s | 745 MiB |
-| Anoeta mosaic · 2,358M points · 9.34 GB LAZ | 765.4 s | 269.9 s | 856 MiB |
-
-Single runs. v0.7 used `--ram-mib 1228`, its documented setting; v0.8 used
-`--ram-mib 1024`. Every v0.8 output is byte-identical to the v0.7 output
-after normalizing the LAS producer field.
-
-**What was not measured.** No 80 GB LAZ was converted: the test machine had
-about 30 GB of free storage. At the throughput of the largest run
-(8.7 million points per second), a LAZ with 80 GB of compressed data at this
-density, about 20 billion points, is *estimated* at 35 to 40 minutes on this
-laptop, with roughly 105 GB of scratch and a 90 GB output. That is an
-extrapolation, not a result, and it misses the 20 minute goal. The time is
-bounded by LAZ decoding and encoding, which already use every core. Memory
-stays inside the budget by design: buffers, partitions and the density
-sample have fixed sizes, and only small per-partition metadata grows with
-the input.
-
-**Crash recovery.** With `--resume`, progress is checkpointed every
-15 seconds (`--checkpoint-secs`). After `kill -9` the same command continues
-from the last checkpoint in either pass. Five consecutive kills on the
-337M-point input and a kill in the second pass of a 2.02 billion point
-input both finished with byte-identical output. A damaged checkpoint is
-detected by its checksum and the conversion restarts from the beginning.
-
-[Design, measurements and limitations](benchmark/v08/README.md)
-
-### How the partition route works
-
-![Nivora Engine v0.8: from LAZ to COPC](docs/architecture.png)
+Across every stage `--ram-mib` splits one budget between batches, partitions
+and buffers, and a rayon pool runs one block or node per core.
 
 ```mermaid
 flowchart LR
@@ -101,28 +139,98 @@ flowchart LR
   E -- finished nodes --> W
 ```
 
-Across every stage: `--ram-mib` splits one budget between batches,
-partitions and buffers; with `--resume` the state (`NIVSPL06`) is
-checkpointed as a stream and `kill -9` at any point resumes to a
-byte-identical COPC; a rayon pool runs one block or node per core.
-`--fast-spill-dir DIR --fast-spill-gib N` puts up to N GiB of scratch on a
-faster drive, always leaving 4 GiB free there.
+<details>
+<summary>All routes at a glance</summary>
 
-**First 80 GB run.** A synthetic mosaic of 515 Anoeta copies (86 GB LAZ,
-21.7 billion points) became a 97 GB COPC with 800,552 nodes in 6 h 50 min
-on a MacBook Air M4 writing scratch to a USB hard disk, with a 1,863 MiB
-peak RSS under `--ram-mib 1024`. That run used the build before the
-sequential scratch log, the entry log, dropped grids and the NEON codec.
+```mermaid
+flowchart LR
+  A[LAS / LAZ] --> B[Parallel decode]
+  B --> C{Route}
+  C -->|Memory| D[In-memory octree]
+  C -->|Disk| E[Packed records]
+  C -->|Compact| F[Delta-coded indices]
+  F --> G[Bounded source rereads]
+  G --> H[Local subtrees]
+  E --> H
+  D --> I[Parallel compression]
+  H --> I
+  I --> J[Ordered COPC writer]
+```
+</details>
 
-**Where the time goes.** On a hard disk the CPU sat about 96% idle:
-scratch I/O is the limit. On an SSD the CPU is the limit, and about 80%
-of it is LAZ arithmetic decoding and encoding, which is sequential bit by
-bit. Dropping the routing grids at the seal made the second-pass
-checkpoint 97% smaller on a real tile. The NEON codec decodes scratch
-63% faster (1.6 to 2.6 GB/s) and saves about 10% of total CPU on a
-4-tile ICGC cloud, with identical output.
+## Performance
 
-## Adaptive compact conversion · v0.7.0
+### v0.8 partition route
+
+MacBook Air M4, ten threads, internal SSD, `--ram-mib 1024`.
+
+| One LAZ to one COPC | v0.7.0 compact | v0.8.0 partition | v0.8 peak RSS |
+|---|---:|---:|---:|
+| Anoeta · 42.1M points · 0.17 GB LAZ | 7.79 s | 3.83 s | 546 MiB |
+| Anoeta mosaic · 337M points · 1.33 GB LAZ | 97.3 s | 39.4 s | 745 MiB |
+| Anoeta mosaic · 2,358M points · 9.34 GB LAZ | 765.4 s | 269.9 s | 856 MiB |
+
+Single runs. v0.7 used `--ram-mib 1228`, its documented setting; v0.8 used
+`--ram-mib 1024`. Every v0.8 output is byte-identical to the v0.7 output
+after normalizing the LAS producer field.
+
+Single runs. v0.7 used `--ram-mib 1228`, its documented setting. Every v0.8
+output is byte-identical to the v0.7 output after normalizing the LAS
+producer field. [Design, measurements and limitations](benchmark/v08/README.md)
+
+### First 80 GB conversion
+
+A synthetic mosaic of 515 Anoeta copies (86 GB LAZ, 21.7 billion points)
+became a 97 GB COPC with 800,552 nodes in **6 h 50 min**, writing scratch to
+a USB hard disk, with a **1,863 MiB** peak RSS under `--ram-mib 1024`. That run
+used the build before the sequential scratch log, the entry log, dropped grids
+and the NEON codec, and served as the baseline for them.
+
+### Where the time goes
+
+- **On a hard disk** the CPU sat about 96% idle: scratch I/O is the limit.
+  The sequential log and the two-drive scratch target it.
+- **On an SSD** the CPU is the limit. About 80% of it is LAZ arithmetic
+  decoding and encoding, which is sequential bit by bit and already runs on
+  every core.
+- Dropping the routing grids at the seal made the second-pass checkpoint 97%
+  smaller on a real tile. The NEON codec decodes scratch 63% faster
+  (1.6 to 2.6 GB/s) and saves about 10% of total CPU on a 4-tile ICGC cloud.
+
+## Reliability
+
+With `--resume`, progress is checkpointed every 15 seconds
+(`--checkpoint-secs`). After `kill -9` the same command continues from the last
+checkpoint in either pass: the first pass from the last saved input block, the
+second from the last committed partition. Five consecutive kills on a
+337M-point input, a kill in the second pass of a 2.02 billion point input and
+13 kills during a real ICGC tile all finished with byte-identical output. A
+damaged checkpoint is detected by its checksum and the conversion restarts.
+
+## Limitations
+
+- One input file per conversion; LAS/LAZ 1.4 point formats 6 to 8, no
+  waveform records.
+- No reprojection: the engine carries WKT and supported Extra Bytes, not
+  arbitrary metadata.
+- `--ram-mib` is a planning budget, not an enforced ceiling. The 80 GB
+  baseline run exceeded it (1,863 MiB against 1,024).
+- The 80 GB result above is a synthetic mosaic on a hard disk. An 80 GB real
+  survey and an 80 GB run on an internal SSD are not yet measured.
+- Do not mix checkpoints across minor versions (v0.7 with v0.8).
+
+## Documentation
+
+- [Operator guide: routes, storage and recovery](docs/guide.md)
+- [Benchmark guide](docs/bench.md)
+- [v0.8 design, measurements and limitations](benchmark/v08/README.md)
+- [Memory-first comparison with untwine and PDAL](benchmark/ram/README.md)
+- [Performance report](benchmark/perf061/Report.md)
+
+## Earlier results
+
+<details>
+<summary><b>Adaptive compact conversion · v0.7.0</b></summary>
 
 Compact mode now schedules adjacent octants together when their records and
 source indices fit the subtree budget. This avoids decoding shared blocks
@@ -150,8 +258,10 @@ fell from 167.09 to 137.45 MB/s across sessions. These tiles used the
 in-memory route. A single 100 GB input remains untested.
 
 [Implementation and sources](benchmark/ooc/v07/design.md) · [Measurements and limitations](benchmark/ooc/v07/README.md)
+</details>
 
-## Barcelona benchmark · v0.6.1
+<details>
+<summary><b>Barcelona benchmark · v0.6.1</b></summary>
 
 **89,231,518 points in 8.121 seconds** across four ICGC tiles, or **10.99 million points/s**. Each batch converted the files sequentially into four COPC outputs. Median conversion time fell 6.56% against v0.4.1 in the same session.
 
@@ -169,33 +279,20 @@ The benchmark used native builds with profile-guided optimization (PGO). The v0.
 **Historical results.** The original v0.4.1 median was **9.109 s** across three batches. The table uses the **8.690 s** retest for a same-session comparison. PDAL and PotreeConverter timings come from earlier single runs per tile. PDAL wrote COPC. PotreeConverter wrote an uncompressed Potree 2 octree, so its time and size reflect a different output format.
 
 [Benchmark method](benchmark/perf061/Report.md) · [Raw timings](benchmark/perf061/awake.jsonl) · [Median calculations](benchmark/perf061/summary.json) · [PDAL and PotreeConverter runs](benchmark/Barcelona.md)
+</details>
 
-## Conversion pipeline
-
-```mermaid
-flowchart LR
-  A[LAS / LAZ] --> B[Parallel decode]
-  B --> C{Route}
-  C -->|Memory| D[In-memory octree]
-  C -->|Disk| E[Packed records]
-  C -->|Compact| F[Delta-coded indices]
-  F --> G[Bounded source rereads]
-  G --> H[Local subtrees]
-  E --> H
-  D --> I[Parallel compression]
-  H --> I
-  I --> J[Ordered COPC writer]
-```
-
-## 80 GB cumulative replay · v0.6
+<details>
+<summary><b>80 GB cumulative replay · v0.6</b></summary>
 
 An early v0.6 replay build processed **80.020 GB cumulatively in 12 min 36 s**, reaching **1,206.47 MiB peak worker RSS** on a MacBook Air M4. The driver launched 246 sequential workers using the four original ICGC tiles and changed the X offset between cycles. It counted 5,488,202,071 points and 85.112 GB of output without retaining payloads. Some compilation and regression tests overlapped this stress run.
 
 This measures repeated in-memory jobs with warm input caches. It does not establish a time or memory guarantee for a single 80 GB tree or include storage throughput. The pilot binary predated compact mode. The release build was checked with a separate four-tile replay.
 
 [Full replay log](benchmark/replay06.jsonl) · [Release build replay](benchmark/verify06.jsonl) · [Real compact conversions](benchmark/compact06.jsonl) · [Crash recovery](benchmark/interrupt06.json)
+</details>
 
-## Compact mode · v0.6
+<details>
+<summary><b>Compact mode · v0.6</b></summary>
 
 Use `--compact` when temporary disk space is limited. The engine saves compressed point references and rereads source blocks as needed.
 
@@ -204,3 +301,11 @@ The packaged v0.6 build converted 89,231,518 points in 58.86 s across four separ
 Peak logical scratch fell from a lower bound of 951.21 MB for raw partitions to 23.59 MB for compressed references, a reduction of at least 97.5% across the workload. This excludes the COPC and optional checkpoints. The trade-off was 4,816 additional block reads. Prefer memory mode for speed when a tile fits.
 
 A separate test killed a compact conversion, damaged one checkpoint and resumed with a different thread count. The recovered COPC matched the clean file byte for byte.
+</details>
+
+## Data credits
+
+- Anoeta survey: SUM4Re project, CC BY 4.0,
+  [doi:10.5281/zenodo.23808860](https://doi.org/10.5281/zenodo.23808860).
+  The large inputs above are translated copies of it.
+- Barcelona tiles: LiDAR Territorial, © ICGC, CC BY 4.0.
