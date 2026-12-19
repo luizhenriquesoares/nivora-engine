@@ -1,5 +1,6 @@
 //! Single-file COPC output. Global counts/offsets are u64. IDs are local to a bounded subtree.
 use super::Result;
+mod entries;
 mod group;
 mod refs;
 pub mod spill;
@@ -19,10 +20,7 @@ pub fn subtree_bytes(ram: Option<u64>, width: usize, limit: usize) -> usize {
 }
 use copc_core::{CopcInfo, Entry, VoxelKey};
 use las::raw::{Header, header::Evlr};
-use laz::{
-    LasZipCompressor, LazVlr, LazVlrBuilder,
-    laszip::{ChunkTable, ChunkTableEntry},
-};
+use laz::{LasZipCompressor, LazVlr, LazVlrBuilder, laszip::ChunkTable};
 use rayon::prelude::*;
 use std::{
     fs::File,
@@ -302,17 +300,22 @@ pub(crate) fn cube(
 }
 
 fn vlr(w: &mut impl Write, user: &str, id: u16, payload: &[u8], extended: bool) -> Result<()> {
+    vlr_header(w, user, id, payload.len() as u64, extended)?;
+    w.write_all(payload)?;
+    Ok(())
+}
+// The header of a VLR or EVLR whose payload of `len` bytes follows.
+fn vlr_header(w: &mut impl Write, user: &str, id: u16, len: u64, extended: bool) -> Result<()> {
     let mut head = [0u8; 60];
     head[2..2 + user.len()].copy_from_slice(user.as_bytes());
     head[18..20].copy_from_slice(&id.to_le_bytes());
     if extended {
-        head[20..28].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        head[20..28].copy_from_slice(&len.to_le_bytes());
         w.write_all(&head)?
     } else {
-        head[20..22].copy_from_slice(&u16::try_from(payload.len())?.to_le_bytes());
+        head[20..22].copy_from_slice(&u16::try_from(len)?.to_le_bytes());
         w.write_all(&head[..54])?
     }
-    w.write_all(payload)?;
     Ok(())
 }
 pub fn convert(
@@ -533,8 +536,7 @@ pub fn convert(
     let mut em = Emitter {
         w,
         zip: &zip,
-        table: ChunkTable::default(),
-        entries: Vec::new(),
+        entries: entries::Entries::Mem(Vec::new()),
         pos: ptr + 8,
         total: 0,
         base: 0,
@@ -687,8 +689,7 @@ type Part = (las::PointData, (f64, f64), [u64; 15]);
 struct Emitter<'a, W: Durable> {
     w: BufWriter<W>,
     zip: &'a LazVlr,
-    table: ChunkTable,
-    entries: Vec<u8>,
+    entries: entries::Entries,
     pos: u64,
     total: u64,
     base: usize,
@@ -706,7 +707,6 @@ impl<W: Durable> Emitter<'_, W> {
         let Self {
             w,
             zip,
-            table,
             entries,
             pos,
             total,
@@ -756,12 +756,8 @@ impl<W: Durable> Emitter<'_, W> {
             };
             let mut buf = [0; 32];
             entry.write_le(&mut buf)?;
-            entries.extend_from_slice(&buf);
+            entries.push(&buf)?;
             w.write_all(payload)?;
-            table.push(ChunkTableEntry {
-                point_count: count as u64,
-                byte_count: payload.len() as u64,
-            });
             (*pos, *total) = advance(*pos, *total, payload.len(), count)?;
             Ok(())
         })?;
@@ -771,6 +767,7 @@ impl<W: Durable> Emitter<'_, W> {
     fn sync(&mut self) -> Result<()> {
         self.w.flush()?;
         self.w.get_mut().sync()?;
+        self.entries.sync()?;
         Ok(())
     }
     // Drop anything a previous attempt appended after the committed position.
@@ -780,30 +777,23 @@ impl<W: Durable> Emitter<'_, W> {
         self.w.seek(SeekFrom::Start(self.pos))?;
         Ok(())
     }
+    // Continue after a checkpoint. `entries` already holds what it counted.
     fn restore(&mut self, p: &spill::Progress) -> Result<()> {
-        if p.entries.len() % 32 != 0 || p.entries.len() / 32 != p.base as usize || p.pos < self.pos
-        {
+        if self.entries.count() != p.base || p.pos < self.pos {
             return Err("invalid output checkpoint".into());
         }
-        let mut at = self.pos;
-        let mut total = 0u64;
-        for e in p.entries.chunks_exact(32) {
-            let size = i32::from_le_bytes(e[24..28].try_into()?) as u64;
-            let count = i32::from_le_bytes(e[28..32].try_into()?) as u64;
-            if u64::from_le_bytes(e[16..24].try_into()?) != at {
-                return Err("invalid output checkpoint".into());
-            }
-            self.table.push(ChunkTableEntry {
-                point_count: count,
-                byte_count: size,
-            });
-            at += size;
-            total += count;
-        }
-        if at != p.pos || total != p.total {
+        let (mut at, mut total) = (self.pos, 0u64);
+        let mut chained = true;
+        self.entries.for_each(|e| {
+            let r = entries::row(e);
+            chained &= u64::from_le_bytes(e[16..24].try_into().unwrap()) == at;
+            at += r.byte_count;
+            total += r.point_count;
+            Ok(())
+        })?;
+        if !chained || at != p.pos || total != p.total {
             return Err("invalid output checkpoint".into());
         }
-        self.entries = p.entries.clone();
         self.base = p.base as usize;
         self.pos = p.pos;
         self.total = p.total;
@@ -829,9 +819,12 @@ impl<W: Durable> Emitter<'_, W> {
         }
         let w = &mut self.w;
         head.large_file.as_mut().unwrap().number_of_points_by_return = counts;
-        self.table.write_to(&mut *w, self.zip)?;
+        let chunks = self.entries.count() as usize;
+        ChunkTable::write_entries_to(&mut *w, self.zip, chunks, self.entries.rows()?)?;
         let evlr = w.stream_position()?;
-        vlr(&mut *w, "copc", 1000, &self.entries, true)?;
+        let hier = self.entries.count() * entries::ENTRY as u64;
+        vlr_header(&mut *w, "copc", 1000, hier, true)?;
+        self.entries.copy_to(&mut *w)?;
         let end = w.stream_position()?;
         head.evlr = Some(Evlr {
             start_of_first_evlr: evlr,
@@ -844,7 +837,7 @@ impl<W: Durable> Emitter<'_, W> {
             halfsize: half,
             spacing: side / GRID as f64,
             root_hier_offset: evlr + 60,
-            root_hier_size: self.entries.len() as u64,
+            root_hier_size: hier,
             gpstime_min: times.0,
             gpstime_max: times.1,
         };
@@ -1136,7 +1129,7 @@ fn large_table_roundtrip() -> Result<()> {
             let mut buf = [0u8; 32];
             e.write_le(&mut buf)?;
             entries.extend_from_slice(&buf);
-            table.push(ChunkTableEntry {
+            table.push(laz::laszip::ChunkTableEntry {
                 point_count: count,
                 byte_count: bytes,
             });
