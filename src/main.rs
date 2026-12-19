@@ -66,6 +66,18 @@ fn run() -> Result<()> {
     if all.first().map(String::as_str) == Some("bench") {
         return bench::run(&all[1..]);
     }
+    // Benchmark input: `nivora mosaic TILE.laz OUT.laz COPIES` lays out
+    // translated copies of a tile, as the bench does, and keeps the file.
+    if all.first().map(String::as_str) == Some("mosaic") {
+        let [_, input, output, copies] = all.as_slice() else {
+            return Err("nivora mosaic TILE.laz OUT.laz COPIES".into());
+        };
+        let copies: u64 = copies.parse()?;
+        let columns = (copies as f64).sqrt().ceil() as u64;
+        let points = mosaic::mosaic(Path::new(input), Path::new(output), copies, columns)?;
+        println!("{points} points");
+        return Ok(());
+    }
     // The benchmark starts its conversions through this same executable.
     let subcommand = matches!(all.first().map(String::as_str), Some("convert" | "replay"));
     if named_bench && !subcommand {
