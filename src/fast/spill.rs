@@ -7,6 +7,7 @@
 //! buffer pool and leave it as compressed column blocks. The second pass
 //! loads one bounded partition at a time and emits nodes in tree order,
 //! so the result matches the other routes byte for byte.
+use super::entries::Entries;
 use super::store::{Extent, Ranges, Store};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -20,9 +21,10 @@ use std::{
 // Above the leaf limit, so a planned split usually replays from memory.
 const FLUSH: usize = 131_072;
 const NONE: u32 = u32::MAX;
-// 04: one log of segments instead of a file per partition; GPS time and
-// colour stored as deltas. A state of an older format starts over.
-const MAGIC: &[u8; 8] = b"NIVSPL04";
+// 05: hierarchy entries in their own append-only log, counted and hashed
+// here. 04: one log of segments instead of a file per partition. A state
+// of an older format starts over.
+const MAGIC: &[u8; 8] = b"NIVSPL05";
 
 pub struct Config {
     /// Directory that holds the partition files.
@@ -556,7 +558,8 @@ pub(super) struct Progress {
     pub base: u64,
     pub pos: u64,
     pub total: u64,
-    pub entries: Vec<u8>,
+    /// SHA-256 of the first `base` entries of the entry log.
+    pub digest: [u8; 32],
 }
 pub(super) struct Resume {
     pub next_block: usize,
@@ -566,6 +569,14 @@ pub(super) struct Resume {
 }
 
 impl Router {
+    /// Where the second pass logs hierarchy entries: next to the state, so a
+    /// checkpoint and its entries live and go together.
+    fn entry_log(&self) -> PathBuf {
+        match &self.cfg.state {
+            Some(state) => state.with_file_name("entries"),
+            None => self.cfg.dir.join("entries"),
+        }
+    }
     fn blocks(&self, file: u32, disk: u64) -> Blocks {
         Blocks::new(
             &self.cfg.dir,
@@ -1186,7 +1197,7 @@ impl Router {
         next_block: usize,
         times: (f64, f64),
         counts: &[u64; 15],
-        progress: Option<(u64, u64, u64, u64, &[u8])>,
+        progress: Option<(u64, u64, u64, u64, [u8; 32])>,
     ) -> Result<()> {
         let Some(path) = self.cfg.state.clone() else {
             return Ok(());
@@ -1242,11 +1253,11 @@ impl Router {
             .lock()
             .unwrap()
             .write_state(|bytes| b.extend_from_slice(bytes));
-        let (units, base, pos, total, entries) = progress.unwrap_or((0, 0, 0, 0, &[]));
-        for v in [units, base, pos, total, entries.len() as u64] {
+        let (units, base, pos, total, digest) = progress.unwrap_or((0, 0, 0, 0, [0; 32]));
+        for v in [units, base, pos, total] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        b.extend_from_slice(entries);
+        b.extend_from_slice(&digest);
         let f = b.finish()?;
         fsync(&f)?;
         drop(f);
@@ -1388,11 +1399,11 @@ impl Router {
                 return Err("partition ranges do not match the recorded size".into());
             }
         }
-        let mut v = [0u64; 5];
+        let mut v = [0u64; 4];
         for x in &mut v {
             *x = u64::from_le_bytes(take(8)?.try_into()?);
         }
-        let entries = take(v[4] as usize)?.to_vec();
+        let digest: [u8; 32] = take(32)?.try_into()?;
         if slots.is_empty() || !matches!(phase, 1 | 2) {
             return Err("empty state".into());
         }
@@ -1423,7 +1434,7 @@ impl Router {
                 base: v[1],
                 pos: v[2],
                 total: v[3],
-                entries,
+                digest,
             }),
         })
     }
@@ -1502,6 +1513,7 @@ pub(super) fn run<W: Durable>(
     let pass = Instant::now();
     if progress.is_none() {
         em.rewind_to_start()?;
+        em.entries = Entries::create(&router.entry_log())?;
         let shared: &Cloud = cloud;
         let width = shared.width;
         // Decode a thin, evenly spaced sample to learn where the cloud is dense.
@@ -1645,7 +1657,9 @@ pub(super) fn run<W: Durable>(
         // Free the whole buffer pool before the second pass needs its memory.
         router.flush_all()?;
         if router.cfg.state.is_some() {
-            router.save(2, blocks, *times, counts, Some((0, 0, em.pos, 0, &[])))?;
+            em.entries.sync()?;
+            let empty = em.entries.digest();
+            router.save(2, blocks, *times, counts, Some((0, 0, em.pos, 0, empty)))?;
             eprintln!("checkpoint partitions sealed");
         }
         router.plan = Vec::new();
@@ -1658,6 +1672,7 @@ pub(super) fn run<W: Durable>(
             peak_rss() >> 20
         );
     } else if let Some(p) = &progress {
+        em.entries = Entries::reopen(&router.entry_log(), p.base, &p.digest)?;
         em.restore(p)?;
     }
     let done = progress.map_or(0, |p| p.units) as usize;
@@ -1782,7 +1797,13 @@ pub(super) fn run<W: Durable>(
                     blocks,
                     *times,
                     counts,
-                    Some((g.end as u64, em.base as u64, em.pos, em.total, &em.entries)),
+                    Some((
+                        g.end as u64,
+                        em.base as u64,
+                        em.pos,
+                        em.total,
+                        em.entries.digest(),
+                    )),
                 )?;
                 eprintln!("checkpoint units={}/{}", g.end, units.len());
                 last = Instant::now();

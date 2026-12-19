@@ -235,14 +235,42 @@ impl ChunkTable {
 
     pub(crate) fn write<W: Write>(
         &self,
-        mut dst: &mut W,
+        dst: &mut W,
         write_point_count: bool,
     ) -> std::io::Result<()> {
+        Self::write_stream(
+            dst,
+            self.len(),
+            self.0.iter().map(|e| Ok(*e)),
+            write_point_count,
+        )
+    }
+
+    /// Writes a chunk table whose entries come from an iterator, so a table
+    /// with millions of chunks need not be held in memory. Produces the same
+    /// bytes as [`ChunkTable::write_to`] for the same entries.
+    pub fn write_entries_to<W: Write>(
+        dst: &mut W,
+        vlr: &LazVlr,
+        count: usize,
+        entries: impl Iterator<Item = std::io::Result<ChunkTableEntry>>,
+    ) -> std::io::Result<()> {
+        Self::write_stream(dst, count, entries, vlr.uses_variable_size_chunks())
+    }
+
+    fn write_stream<W: Write>(
+        mut dst: &mut W,
+        count: usize,
+        entries: impl Iterator<Item = std::io::Result<ChunkTableEntry>>,
+        write_point_count: bool,
+    ) -> std::io::Result<()> {
+        let count32 = u32::try_from(count)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many chunks"))?;
         // Write header
         dst.write_u32::<LittleEndian>(0)?;
-        dst.write_u32::<LittleEndian>(self.len() as u32)?;
+        dst.write_u32::<LittleEndian>(count32)?;
 
-        if self.is_empty() {
+        if count == 0 {
             return Ok(());
         }
 
@@ -253,7 +281,10 @@ impl ChunkTable {
             .build_initialized();
 
         let mut previous_entry = ChunkTableEntry::default();
-        for current_entry in &self.0 {
+        let mut seen = 0usize;
+        for current_entry in entries {
+            let current_entry = current_entry?;
+            seen += 1;
             if write_point_count {
                 compressor.compress(
                     &mut encoder,
@@ -270,6 +301,12 @@ impl ChunkTable {
                 BYTE_COUNT_CONTEXT,
             )?;
             previous_entry.byte_count = current_entry.byte_count;
+        }
+        if seen != count {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunk count does not match the entries",
+            ));
         }
         encoder.done()?;
         Ok(())

@@ -477,8 +477,15 @@ fn resume_partition(
                 };
                 if numbered("s-")
                     || numbered("l-")
-                    || ["state", "state.tmp", "out.partial", "done", "manifest.json"]
-                        .contains(&f.as_str())
+                    || [
+                        "state",
+                        "state.tmp",
+                        "entries",
+                        "out.partial",
+                        "done",
+                        "manifest.json",
+                    ]
+                    .contains(&f.as_str())
                 {
                     fs::remove_file(p)?;
                 }
