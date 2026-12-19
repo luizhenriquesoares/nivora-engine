@@ -66,6 +66,18 @@ fn run() -> Result<()> {
     if all.first().map(String::as_str) == Some("bench") {
         return bench::run(&all[1..]);
     }
+    // Benchmark input: `nivora mosaic TILE.laz OUT.laz COPIES` lays out
+    // translated copies of a tile, as the bench does, and keeps the file.
+    if all.first().map(String::as_str) == Some("mosaic") {
+        let [_, input, output, copies] = all.as_slice() else {
+            return Err("nivora mosaic TILE.laz OUT.laz COPIES".into());
+        };
+        let copies: u64 = copies.parse()?;
+        let columns = (copies as f64).sqrt().ceil() as u64;
+        let points = mosaic::mosaic(Path::new(input), Path::new(output), copies, columns)?;
+        println!("{points} points");
+        return Ok(());
+    }
     // The benchmark starts its conversions through this same executable.
     let subcommand = matches!(all.first().map(String::as_str), Some("convert" | "replay"));
     if named_bench && !subcommand {
@@ -459,8 +471,12 @@ fn resume_partition(
             for entry in fs::read_dir(d)? {
                 let p = entry?.path();
                 let f = p.file_name().unwrap().to_string_lossy().into_owned();
-                if f.strip_prefix("s-")
-                    .is_some_and(|s| s.parse::<u32>().is_ok())
+                let numbered = |prefix: &str| {
+                    f.strip_prefix(prefix)
+                        .is_some_and(|s| s.parse::<u32>().is_ok())
+                };
+                if numbered("s-")
+                    || numbered("l-")
                     || ["state", "state.tmp", "out.partial", "done", "manifest.json"]
                         .contains(&f.as_str())
                 {
