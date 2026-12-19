@@ -19,7 +19,8 @@ use std::{
 // Above the leaf limit, so a planned split usually replays from memory.
 const FLUSH: usize = 131_072;
 const NONE: u32 = u32::MAX;
-const MAGIC: &[u8; 8] = b"NIVSPL02";
+// 03: GPS time and colour stored as deltas. A state of an older format starts over.
+const MAGIC: &[u8; 8] = b"NIVSPL03";
 
 pub struct Config {
     /// Directory that holds the partition files.
@@ -153,6 +154,7 @@ struct Slot {
 pub(super) struct Router {
     cfg: Config,
     width: usize,
+    codec: Codec,
     limit: usize,
     slots: Vec<Slot>,
     pending: usize,
@@ -211,9 +213,61 @@ fn hash(data: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
-// Columns compress far better than interleaved records. Coordinates are
-// stored as zigzag differences, every other byte position as its own plane.
-fn encode_block(raw: &[u8], w: usize) -> std::io::Result<Vec<u8>> {
+/// Record layout as the scratch codec sees it: the width, and where the
+/// RGB channels are when the format has them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Codec {
+    w: usize,
+    gps: Option<usize>,
+    color: Option<usize>,
+}
+impl Codec {
+    pub(super) fn of(h: &las::Header) -> Self {
+        let f = h.point_format();
+        Self {
+            w: f.len() as usize,
+            // Formats 6 and up keep GPS time at 22 and, in PF7/PF8, RGB
+            // right after the 30 common bytes.
+            gps: f.is_extended.then_some(22),
+            color: (f.is_extended && f.has_color).then_some(30),
+        }
+    }
+}
+
+// Colour channels as wrapping deltas from the previous record, green and
+// blue relative to red: neighbours share colour, and channels move together.
+#[inline]
+fn color_forward(p: &[u8], at: usize, prev: &mut [u16; 3]) -> [u8; 6] {
+    let mut d = [0u16; 3];
+    for (ch, v) in d.iter_mut().enumerate() {
+        let x = u16::from_le_bytes([p[at + 2 * ch], p[at + 2 * ch + 1]]);
+        *v = x.wrapping_sub(prev[ch]);
+        prev[ch] = x;
+    }
+    let (r, g, b) = (d[0], d[1].wrapping_sub(d[0]), d[2].wrapping_sub(d[0]));
+    let mut out = [0u8; 6];
+    out[..2].copy_from_slice(&r.to_le_bytes());
+    out[2..4].copy_from_slice(&g.to_le_bytes());
+    out[4..].copy_from_slice(&b.to_le_bytes());
+    out
+}
+#[inline]
+fn color_inverse(p: &mut [u8], at: usize, prev: &mut [u16; 3]) {
+    let c = |k: usize| u16::from_le_bytes([p[at + 2 * k], p[at + 2 * k + 1]]);
+    let r = c(0);
+    let d = [r, c(1).wrapping_add(r), c(2).wrapping_add(r)];
+    for ch in 0..3 {
+        prev[ch] = prev[ch].wrapping_add(d[ch]);
+        p[at + 2 * ch..at + 2 * ch + 2].copy_from_slice(&prev[ch].to_le_bytes());
+    }
+}
+
+// Columns compress far better than interleaved records. Coordinates and GPS
+// time are stored as zigzag differences (GPS as its bit pattern), colour as
+// differences between channels and records (see `color_forward`), every
+// other byte position as its own plane.
+fn encode_block(raw: &[u8], codec: Codec) -> std::io::Result<Vec<u8>> {
+    let w = codec.w;
     let n = raw.len() / w;
     let mut t = vec![0u8; raw.len()];
     for k in 0..3 {
@@ -238,6 +292,26 @@ fn encode_block(raw: &[u8], w: usize) -> std::io::Result<Vec<u8>> {
             *dst = p[12 + j];
         }
     }
+    if let Some(at) = codec.gps {
+        let mut prev = 0u64;
+        for (i, p) in raw.chunks_exact(w).enumerate() {
+            let v = u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+            let d = v.wrapping_sub(prev) as i64;
+            prev = v;
+            let z = ((d << 1) ^ (d >> 63)) as u64;
+            for k in 0..8 {
+                t[(at + k) * n + i] = (z >> (8 * k)) as u8;
+            }
+        }
+    }
+    if let Some(at) = codec.color {
+        let mut prev = [0u16; 3];
+        for (i, p) in raw.chunks_exact(w).enumerate() {
+            for (k, byte) in color_forward(p, at, &mut prev).into_iter().enumerate() {
+                t[(at + k) * n + i] = byte;
+            }
+        }
+    }
     // Compress straight behind the 16-byte header: no second copy of the body.
     let mut out = vec![0u8; 16 + zstd::zstd_safe::compress_bound(t.len())];
     let len = zstd::bulk::compress_to_buffer(&t, &mut out[16..], 1)?;
@@ -249,7 +323,8 @@ fn encode_block(raw: &[u8], w: usize) -> std::io::Result<Vec<u8>> {
     out[8..16].copy_from_slice(&sum.to_le_bytes());
     Ok(out)
 }
-fn decode_block(body: &[u8], n: usize, w: usize) -> std::io::Result<Vec<u8>> {
+fn decode_block(body: &[u8], n: usize, codec: Codec) -> std::io::Result<Vec<u8>> {
+    let w = codec.w;
     let t = zstd::bulk::decompress(body, n * w)?;
     if t.len() != n * w {
         return Err(std::io::ErrorKind::InvalidData.into());
@@ -273,6 +348,21 @@ fn decode_block(body: &[u8], n: usize, w: usize) -> std::io::Result<Vec<u8>> {
     for (j, plane) in t[12 * n..].chunks_exact(n.max(1)).enumerate() {
         for (src, p) in plane.iter().zip(raw.chunks_exact_mut(w)) {
             p[12 + j] = *src;
+        }
+    }
+    if let Some(at) = codec.gps {
+        let mut prev = 0u64;
+        for p in raw.chunks_exact_mut(w) {
+            let z = u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+            let d = ((z >> 1) as i64) ^ -((z & 1) as i64);
+            prev = prev.wrapping_add(d as u64);
+            p[at..at + 8].copy_from_slice(&prev.to_le_bytes());
+        }
+    }
+    if let Some(at) = codec.color {
+        let mut prev = [0u16; 3];
+        for p in raw.chunks_exact_mut(w) {
+            color_inverse(p, at, &mut prev);
         }
     }
     Ok(raw)
@@ -375,7 +465,7 @@ struct Job {
     path: PathBuf,
     blocks: Vec<Vec<u8>>,
 }
-fn write_jobs(jobs: &[Job], w: usize) -> std::result::Result<Vec<(usize, u64)>, String> {
+fn write_jobs(jobs: &[Job], codec: Codec) -> std::result::Result<Vec<(usize, u64)>, String> {
     jobs.par_iter()
         .map(|job| {
             let run = || -> std::io::Result<u64> {
@@ -385,7 +475,7 @@ fn write_jobs(jobs: &[Job], w: usize) -> std::result::Result<Vec<(usize, u64)>, 
                     .open(&job.path)?;
                 let mut bytes = 0u64;
                 for raw in &job.blocks {
-                    let block = encode_block(raw, w)?;
+                    let block = encode_block(raw, codec)?;
                     f.write_all(&block)?;
                     bytes += block.len() as u64;
                 }
@@ -409,6 +499,7 @@ fn load(
     let mut left = usize::try_from(count)?;
     let mut out = Vec::with_capacity(left.div_ceil(BLOCK));
     let mut cur = Vec::with_capacity(left.min(BLOCK) * w);
+    let codec = Codec::of(h);
     let mut blocks = Blocks::open(path, disk)?;
     loop {
         let mut batch = Vec::new();
@@ -423,7 +514,7 @@ fn load(
         }
         let raw = batch
             .par_iter()
-            .map(|(n, body)| decode_block(body, *n, w).map_err(|e| e.to_string()))
+            .map(|(n, body)| decode_block(body, *n, codec).map_err(|e| e.to_string()))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for block in raw {
             let mut bytes = block.as_slice();
@@ -504,13 +595,14 @@ impl Router {
     }
     pub(super) fn open(
         cfg: Config,
-        width: usize,
+        codec: Codec,
         limit: usize,
         points: u64,
     ) -> Result<(Self, Option<Resume>)> {
         let mut r = Self {
             cfg,
-            width,
+            width: codec.w,
+            codec,
             limit,
             slots: Vec::new(),
             pending: 0,
@@ -730,7 +822,7 @@ impl Router {
     fn write_ready(&mut self) -> Result<()> {
         self.stage();
         let jobs = self.take_staged();
-        let written = write_jobs(&jobs, self.width)?;
+        let written = write_jobs(&jobs, self.codec)?;
         self.settle(written);
         Ok(())
     }
@@ -754,7 +846,7 @@ impl Router {
         let (file, disk) = (self.slots[i].file, self.slots[i].disk);
         self.begin_inner(i);
         let mut blocks = Blocks::open(&self.path(file), disk)?;
-        let w = self.width;
+        let (w, codec) = (self.width, self.codec);
         loop {
             let mut batch = Vec::new();
             while batch.len() < 16 {
@@ -769,7 +861,7 @@ impl Router {
             let raw = batch
                 .par_iter()
                 .map(|(n, body)| {
-                    let block = decode_block(body, *n, w).map_err(|e| e.to_string())?;
+                    let block = decode_block(body, *n, codec).map_err(|e| e.to_string())?;
                     let codes: Vec<u64> = block.chunks_exact(w).map(|p| c.code(p)).collect();
                     Ok((block, codes))
                 })
@@ -1387,7 +1479,11 @@ pub(super) fn run<W: Durable>(
     split_time: &mut Duration,
 ) -> Result<()> {
     let interval = cfg.interval;
-    let (mut router, resume) = Router::open(cfg, cloud.width, cloud.limit, h.number_of_points())?;
+    let codec = Codec::of(h);
+    if codec.w != cloud.width {
+        return Err("record width does not match the point format".into());
+    }
+    let (mut router, resume) = Router::open(cfg, codec, cloud.limit, h.number_of_points())?;
     let mut first = 0;
     let mut progress = None;
     if let Some(r) = resume {
@@ -1519,7 +1615,7 @@ pub(super) fn run<W: Durable>(
                 // Compressing what the previous batch retired overlaps with
                 // routing the current batch.
                 let (written, fed) = rayon::join(
-                    || write_jobs(&jobs, width),
+                    || write_jobs(&jobs, codec),
                     || -> std::result::Result<(), String> {
                         let views: Vec<(&[u8], &[u64])> = current
                             .iter()
@@ -1707,13 +1803,22 @@ mod tests {
                 };
             }
             raw[..4].copy_from_slice(&i32::MIN.to_le_bytes());
-            let block = encode_block(&raw, w).unwrap();
-            assert_eq!(
-                u32::from_le_bytes(block[..4].try_into().unwrap()) as usize,
-                n
-            );
-            assert_eq!(hash(&block[16..]).to_le_bytes(), block[8..16]);
-            assert_eq!(decode_block(&block[16..], n, w).unwrap(), raw);
+            // Raw, then GPS at 22 and RGB at 30 as in PF7/PF8, extremes too.
+            if w >= 36 {
+                raw[22..30].copy_from_slice(&u64::MAX.to_le_bytes());
+                raw[30..36].copy_from_slice(&[0xFF; 6]);
+            }
+            let layouts = [(None, None), (Some(22), Some(30))];
+            for (gps, color) in layouts.into_iter().filter(|l| l.0.is_none() || w >= 36) {
+                let codec = Codec { w, gps, color };
+                let block = encode_block(&raw, codec).unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(block[..4].try_into().unwrap()) as usize,
+                    n
+                );
+                assert_eq!(hash(&block[16..]).to_le_bytes(), block[8..16]);
+                assert_eq!(decode_block(&block[16..], n, codec).unwrap(), raw);
+            }
         }
     }
     #[test]
