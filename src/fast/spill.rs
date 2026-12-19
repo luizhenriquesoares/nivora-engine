@@ -1710,6 +1710,15 @@ pub(super) fn run<W: Durable>(
             }
         })
         .collect();
+    // Each range is one jump on the drive: on a hard drive the second pass
+    // can be bound by their count rather than by the bytes.
+    let left = &units[done.min(units.len())..];
+    eprintln!(
+        "second_pass_units={} second_pass_ranges={} second_pass_scratch_bytes={}",
+        left.len(),
+        left.iter().map(|u| u.extents.len()).sum::<usize>(),
+        left.iter().map(|u| u.disk).sum::<u64>()
+    );
     let template: &Cloud = cloud;
     let router_dir = router.cfg.dir.clone();
     // One partition is loaded and indexed while the previous one is encoded.
