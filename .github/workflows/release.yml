@@ -1,11 +1,11 @@
 # Builds the Nivora CLI and the double-click benchmark for Windows and macOS.
-# Every push and pull request runs the tests; a v* tag also publishes the
+# Every pull request (and push to main) runs the tests; a v* tag also publishes the
 # archives on the GitHub Releases page.
 name: build
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -23,18 +23,24 @@ jobs:
             target: x86_64-pc-windows-msvc
             name: windows-x64
             exe: .exe
+            run: true
           - os: macos-latest
             target: aarch64-apple-darwin
             name: macos-arm64
             exe: ""
-          - os: macos-13
+            run: true
+          # GitHub retired the Intel macOS images, so this one is cross-built on
+          # Apple Silicon; its tests and smoke run already pass on macos-arm64.
+          - os: macos-latest
             target: x86_64-apple-darwin
             name: macos-x64
             exe: ""
+            run: false
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             name: linux-x64
             exe: ""
+            run: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -43,6 +49,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Test
+        if: matrix.run
         run: cargo test --release --locked --target ${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -68,6 +75,7 @@ jobs:
           name: nivora-${{ matrix.name }}
           path: nivora-${{ matrix.name }}.*
       - name: Smoke test the benchmark
+        if: matrix.run
         shell: bash
         run: |
           set -euo pipefail
@@ -76,6 +84,7 @@ jobs:
           "target/${{ matrix.target }}/release/nivora${{ matrix.exe }}" bench fixture.laz --size-gb 0.2 --ram-mib 512 --work bench-out --yes --no-untwine
           cat bench-out/report.json
       - uses: actions/upload-artifact@v4
+        if: matrix.run
         with:
           name: bench-report-${{ matrix.name }}
           path: bench-out/report.*
