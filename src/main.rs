@@ -2,6 +2,7 @@ mod bench;
 mod checkpoint;
 mod fast;
 mod layered;
+mod legacy;
 mod mosaic;
 mod replay;
 mod reuse;
@@ -137,6 +138,30 @@ fn run() -> Result<()> {
         .filter(|x| !x.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let start = Instant::now();
+    // Fail on a missing CRS before any legacy rewrite spends time on the input.
+    if wkt.is_none() {
+        let r = las::Reader::from_path(&input)?;
+        if r.header().get_wkt_crs_bytes().is_none() {
+            return Err(missing_wkt(r.header()).into());
+        }
+    }
+    // COPC needs point formats 6-8: legacy clouds are rewritten first, into a
+    // staged LAZ next to the scratch files that a resumed run reuses.
+    let name = out
+        .file_name()
+        .map_or("out".into(), |n| n.to_string_lossy());
+    let input = match legacy::stage(
+        &input,
+        spill.as_deref().unwrap_or(parent),
+        &name,
+        threads.clamp(1, 256),
+    )? {
+        Some(staged) => {
+            *STAGED.lock().unwrap() = Some(staged.clone());
+            staged
+        }
+        None => input,
+    };
     // A compact run can revisit any source block after the first pass.
     let original = fs::metadata(&input)?;
     let reader = las::Reader::from_path(&input)?;
@@ -162,7 +187,7 @@ fn run() -> Result<()> {
         .filter(|s| !s.is_empty());
     let crs = embedded
         .or(wkt.as_deref())
-        .ok_or("missing WKT, supply --wkt with verified CRS")?
+        .ok_or_else(|| missing_wkt(h))?
         .trim();
     if !crs.contains('[') || !crs.ends_with(']') || crs.contains('\0') {
         return Err("invalid WKT".into());
@@ -488,9 +513,30 @@ fn resume_partition(
     );
     Ok(())
 }
+/// Explains a missing CRS, naming the EPSG code of GeoTIFF keys when present.
+fn missing_wkt(h: &las::Header) -> String {
+    let epsg = h
+        .get_geotiff_crs()
+        .ok()
+        .flatten()
+        .and_then(|g| g.get_projected_crs_geo_key_value());
+    match epsg {
+        Some(code) => format!(
+            "missing WKT: the file names EPSG:{code} in GeoTIFF keys; supply --wkt with that CRS (for example the WKT from https://epsg.io/{code}.wkt)"
+        ),
+        None => "missing WKT, supply --wkt with verified CRS".into(),
+    }
+}
+
+/// Staged copy of a legacy input, removed once the conversion succeeds.
+static STAGED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 fn main() -> ExitCode {
     let code = match run() {
         Ok(()) => {
+            if let Some(path) = STAGED.lock().unwrap().take() {
+                legacy::discard(&path);
+            }
             // Read by tests and benchmarks that check the --ram-mib ceiling.
             let peak = fast::peak_rss();
             let converted = matches!(env::args().nth(1).as_deref(), Some("convert" | "replay"));
