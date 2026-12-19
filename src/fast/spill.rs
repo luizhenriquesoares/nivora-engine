@@ -21,6 +21,13 @@ use std::{
 // Above the leaf limit, so a planned split usually replays from memory.
 const FLUSH: usize = 131_072;
 const NONE: u32 = u32::MAX;
+/// Ranges of a group closer than this are read in one request, gap included:
+/// a hard drive reads this much in about the time one jump costs.
+const GAP: u64 = 256 << 10;
+/// Groups whose scratch exceeds this stream partition by partition: their
+/// compressed bytes would sit in memory beside the decoded points, and
+/// large partitions gain little since their ranges are large already.
+const GATHER_MAX: u64 = 16 << 20;
 // 06: segments may live on a second, faster drive. 05: hierarchy entries
 // in their own append-only log, counted and hashed here. 04: one log of segments instead of a file per partition. A state
 // of an older format starts over.
@@ -380,14 +387,21 @@ fn decode_block(body: &[u8], n: usize, codec: Codec) -> std::io::Result<Vec<u8>>
 }
 
 struct Blocks {
-    r: Ranges,
+    r: Box<dyn Read + Send>,
     left: u64,
 }
 impl Blocks {
     fn new(dirs: Dirs, extents: Vec<Extent>, len: u64) -> Self {
         Self {
-            r: Ranges::new(dirs, extents),
+            r: Box::new(Ranges::new(dirs, extents)),
             left: len,
+        }
+    }
+    /// Blocks of a partition whose bytes were already gathered.
+    fn of(bytes: Vec<u8>) -> Self {
+        Self {
+            left: bytes.len() as u64,
+            r: Box::new(std::io::Cursor::new(bytes)),
         }
     }
     fn next(&mut self) -> Result<Option<(usize, Vec<u8>)>> {
@@ -510,19 +524,11 @@ fn write_jobs(
 }
 
 // Load one partition as packed blocks of exactly BLOCK records.
-fn load(
-    dirs: Dirs,
-    extents: Vec<Extent>,
-    disk: u64,
-    count: u64,
-    w: usize,
-    h: &las::Header,
-) -> Result<Vec<las::PointData>> {
+fn load(mut blocks: Blocks, count: u64, w: usize, h: &las::Header) -> Result<Vec<las::PointData>> {
     let mut left = usize::try_from(count)?;
     let mut out = Vec::with_capacity(left.div_ceil(BLOCK));
     let mut cur = Vec::with_capacity(left.min(BLOCK) * w);
     let codec = Codec::of(h);
-    let mut blocks = Blocks::new(dirs, extents, disk);
     loop {
         let mut batch = Vec::new();
         while batch.len() < 16 {
@@ -1477,12 +1483,14 @@ impl Router {
         };
         let inner = self.slots.iter().filter(|s| s.inner.is_some()).count();
         eprintln!(
-            "scratch_fast_peak_bytes={} scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} scratch_read_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
+            "scratch_fast_peak_bytes={} scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} scratch_read_bytes={} scratch_gather_requests={} scratch_streamed_ranges={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
             fast_bytes,
             disk_peak,
             self.peak,
             self.written,
             super::store::fetched(),
+            super::store::gathers(),
+            super::store::streamed(),
             self.slots.len(),
             inner,
             self.grid_peak,
@@ -1734,7 +1742,7 @@ pub(super) fn run<W: Durable>(
     // One partition is loaded and indexed while the previous one is encoded.
     // The rendezvous channel keeps at most two partitions in memory.
     type Built = (Cloud, Vec<Node>, Duration);
-    let build = |u: &Unit| -> std::result::Result<Built, String> {
+    let build = |u: &Unit, blocks: Blocks| -> std::result::Result<Built, String> {
         let now = Instant::now();
         let len = u32::try_from(u.count).map_err(|e| e.to_string())?;
         if len == 0 {
@@ -1742,15 +1750,7 @@ pub(super) fn run<W: Durable>(
         }
         let c = Cloud {
             pool: Pool::default(),
-            blocks: load(
-                dirs.clone(),
-                u.extents.clone(),
-                u.disk,
-                u.count,
-                template.width,
-                h,
-            )
-            .map_err(|e| e.to_string())?,
+            blocks: load(blocks, u.count, template.width, h).map_err(|e| e.to_string())?,
             width: template.width,
             low: template.low,
             scale: template.scale,
@@ -1785,12 +1785,34 @@ pub(super) fn run<W: Durable>(
         at = end;
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<Vec<Built>, String>>(0);
-    let (units, groups) = (&units, &groups);
+    let (units, groups, dirs) = (&units, &groups, &dirs);
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             for g in groups {
-                let built: std::result::Result<Vec<Built>, String> =
-                    units[g.clone()].par_iter().map(&build).collect();
+                let group = &units[g.clone()];
+                // Several small partitions: one sweep over the log fetches
+                // their ranges in disk order, merging those that lie close
+                // together, instead of a jump per range from as many threads
+                // at once. A lone partition streams, so its compressed bytes
+                // never sit in memory beside the decoded points.
+                let built: std::result::Result<Vec<Built>, String> = if group.len() > 1
+                    && group.iter().map(|u| u.disk).sum::<u64>() <= GATHER_MAX
+                {
+                    let lists: Vec<Vec<Extent>> = group.iter().map(|u| u.extents.clone()).collect();
+                    match super::store::gather(dirs, &lists, GAP) {
+                        Ok(all) => group
+                            .par_iter()
+                            .zip(all)
+                            .map(|(u, b)| build(u, Blocks::of(b)))
+                            .collect(),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    group
+                        .iter()
+                        .map(|u| build(u, Blocks::new(dirs.clone(), u.extents.clone(), u.disk)))
+                        .collect()
+                };
                 let failed = built.is_err();
                 if tx.send(built).is_err() || failed {
                     break;

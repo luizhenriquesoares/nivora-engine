@@ -32,6 +32,8 @@ const SEGMENT: u64 = 256 << 20;
 const WRITE: usize = 4 << 20;
 /// Most bytes of a range that one read fetches.
 const WINDOW: usize = 1 << 20;
+/// Most bytes one gathering request spans.
+const GATHER: u64 = 32 << 20;
 /// Free space a segment must leave on the fast drive, so scratch never
 /// fills the drive the system runs from.
 const RESERVE: u64 = 4 << 30;
@@ -42,6 +44,16 @@ pub(super) type Dirs = std::sync::Arc<[PathBuf; 2]>;
 
 /// Bytes every finished reader of this process fetched from segments.
 static FETCHED: AtomicU64 = AtomicU64::new(0);
+/// Requests gathering reads made, each one jump on the drive.
+static GATHERS: AtomicU64 = AtomicU64::new(0);
+pub(super) fn gathers() -> u64 {
+    GATHERS.load(Relaxed)
+}
+/// Ranges streamed one by one through [`Ranges`], each also one jump.
+static STREAMED: AtomicU64 = AtomicU64::new(0);
+pub(super) fn streamed() -> u64 {
+    STREAMED.load(Relaxed)
+}
 /// Scratch bytes read back so far, for the run's statistics.
 pub(super) fn fetched() -> u64 {
     FETCHED.load(Relaxed)
@@ -441,7 +453,17 @@ fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     // The directory itself is made with its first segment: ask its nearest
     // existing ancestor, which is on the same drive.
-    let dir = dir.ancestors().find(|d| d.exists())?;
+    // A relative path ends in "", which is the current directory.
+    let dir = dir
+        .ancestors()
+        .map(|d| {
+            if d.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                d
+            }
+        })
+        .find(|d| d.exists())?;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid C string and `st` a writable statvfs.
@@ -509,6 +531,7 @@ impl Read for Ranges {
                     self.open = Some((e.seg, f, 0));
                 }
                 (self.off, self.left) = (e.off, e.len);
+                STREAMED.fetch_add(1, Relaxed);
             }
             let (_, f, cursor) = self.open.as_mut().unwrap();
             if *cursor != self.off {
@@ -543,6 +566,71 @@ impl Read for Ranges {
         self.at += n;
         Ok(n)
     }
+}
+
+/// Read the ranges of several files in one sweep over the log.
+///
+/// Every range of every list is visited in log order, and ranges that lie
+/// within `gap` bytes of each other come in one request, gap included: on a
+/// hard drive a jump costs as much as reading a few hundred kilobytes. Each
+/// list gets its bytes back in its own order, exactly as [`Ranges`] would
+/// give them, so callers see no difference but fewer, larger reads.
+pub(super) fn gather(
+    dirs: &Dirs,
+    lists: &[Vec<Extent>],
+    gap: u64,
+) -> std::io::Result<Vec<Vec<u8>>> {
+    // (extent, list, where its bytes go in that list's output)
+    let mut all: Vec<(Extent, usize, usize)> = Vec::new();
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(lists.len());
+    for (k, list) in lists.iter().enumerate() {
+        let mut at = 0usize;
+        for e in list {
+            all.push((*e, k, at));
+            at += usize::try_from(e.len).map_err(std::io::Error::other)?;
+        }
+        out.push(vec![0u8; at]);
+    }
+    all.sort_unstable_by_key(|(e, ..)| (e.tier, e.seg, e.off));
+    let mut open: Option<(u8, u32, File)> = None;
+    let mut buf = Vec::new();
+    let mut fetched = 0u64;
+    let mut i = 0;
+    while i < all.len() {
+        // One request: ranges of one segment, close together, bounded size.
+        let (first, ..) = all[i];
+        let (start, mut end) = (first.off, first.off + first.len);
+        let mut j = i + 1;
+        while j < all.len() {
+            let e = all[j].0;
+            if e.tier != first.tier
+                || e.seg != first.seg
+                || e.off > end + gap
+                || e.off + e.len - start > GATHER
+            {
+                break;
+            }
+            end = end.max(e.off + e.len);
+            j += 1;
+        }
+        if !matches!(&open, Some((tier, seg, _)) if (*tier, *seg) == (first.tier, first.seg)) {
+            let path = dirs[first.tier as usize].join(segment_name(first.seg));
+            open = Some((first.tier, first.seg, File::open(path)?));
+        }
+        let f = &mut open.as_mut().unwrap().2;
+        f.seek(SeekFrom::Start(start))?;
+        buf.resize((end - start) as usize, 0);
+        f.read_exact(&mut buf)?;
+        fetched += end - start;
+        GATHERS.fetch_add(1, Relaxed);
+        for &(e, k, at) in &all[i..j] {
+            let from = (e.off - start) as usize;
+            out[k][at..at + e.len as usize].copy_from_slice(&buf[from..from + e.len as usize]);
+        }
+        i = j;
+    }
+    FETCHED.fetch_add(fetched, Relaxed);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -710,5 +798,31 @@ mod tests {
         assert_eq!(s.extents(4)[0].tier, 0, "and then it is full again");
         assert_eq!(read_all(s.dirs(), s.extents(3)), vec![4; 60]);
         assert_eq!(read_all(s.dirs(), s.extents(4)), vec![5; 60]);
+    }
+
+    #[test]
+    fn gathering_gives_each_list_what_its_ranges_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::with_limit(dir.path().to_owned(), None, 50_000);
+        let mut expect: Vec<Vec<u8>> = vec![Vec::new(); 5];
+        for i in 0..400usize {
+            let file = i * 7 % 5;
+            let bytes: Vec<u8> = (0..(1 + i * 53 % 900))
+                .map(|k| (i * 17 + k) as u8)
+                .collect();
+            s.append(file as u32, &bytes).unwrap();
+            expect[file].extend(&bytes);
+        }
+        s.flush().unwrap();
+        let lists: Vec<Vec<Extent>> = (0..5u32).map(|f| s.extents(f)).collect();
+        for gap in [0, 100, 1 << 20] {
+            let got = gather(&s.dirs(), &lists, gap).unwrap();
+            assert_eq!(got, expect, "gap {gap}");
+        }
+        // A subset, out of order, also comes back whole.
+        let some = vec![lists[3].clone(), lists[0].clone()];
+        let got = gather(&s.dirs(), &some, 4096).unwrap();
+        assert_eq!(got, vec![expect[3].clone(), expect[0].clone()]);
+        assert!(gather(&s.dirs(), &[], 0).unwrap().is_empty());
     }
 }
