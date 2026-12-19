@@ -325,6 +325,7 @@ dependencies = [
  "copc-core",
  "las",
  "laz",
+ "libc",
  "rayon",
  "serde_json",
  "sha2",

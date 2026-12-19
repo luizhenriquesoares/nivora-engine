@@ -26,7 +26,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--partition | --compact | --disk] [--ram-mib 1024] [--checkpoint-secs 15] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]\nnivora bench [INPUT.laz] [--size-gb N] [--ram-mib 1024] [--work DIR] [--wkt FILE] [--no-kill] [--no-untwine] [--yes]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--fast-spill-dir DIR [--fast-spill-gib 8]] [--node-size 100000] [--packed-mib 1024] [--threads N] [--partition | --compact | --disk] [--ram-mib 1024] [--checkpoint-secs 15] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]\nnivora bench [INPUT.laz] [--size-gb N] [--ram-mib 1024] [--work DIR] [--wkt FILE] [--no-kill] [--no-untwine] [--yes]";
 
 fn check(path: &Path, n: u64) -> Result<()> {
     let mut f = fs::File::open(path)?;
@@ -97,6 +97,8 @@ fn run() -> Result<()> {
     let mut shift = 0.0f64;
     let input = PathBuf::from(args.next().ok_or(HELP)?);
     let (mut output, mut wkt, mut spill, mut size) = (None, None, None, 100000u32);
+    // A faster drive for the first scratch segments, and its quota.
+    let (mut fast_spill, mut fast_gib) = (None::<PathBuf>, 8f64);
     while let Some(k) = args.next() {
         match k.as_str() {
             "--disk" => {
@@ -136,6 +138,13 @@ fn run() -> Result<()> {
             "--checkpoint-secs" => interval = v.parse()?,
             "--wkt" => wkt = Some(fs::read_to_string(v)?),
             "--spill-dir" => spill = Some(PathBuf::from(v)),
+            "--fast-spill-dir" => fast_spill = Some(PathBuf::from(v)),
+            "--fast-spill-gib" => {
+                fast_gib = v.parse()?;
+                if !(fast_gib.is_finite() && fast_gib >= 0.) {
+                    return Err(HELP.into());
+                }
+            }
             "--node-size" => size = v.parse()?,
             _ => return Err(HELP.into()),
         }
@@ -276,7 +285,16 @@ fn run() -> Result<()> {
     if partition && part > u32::MAX as usize / 2 {
         return Err("partition budget too large".into());
     }
+    // Fast segments of a run go to a directory named after its scratch
+    // directory, so runs that share a fast drive never meet.
+    let fast_of = |dir: &Path| {
+        fast_spill.as_ref().map(|f| {
+            let name = dir.file_name().unwrap_or("scratch".as_ref());
+            (f.join(name), (fast_gib * (1u64 << 30) as f64) as u64)
+        })
+    };
     let scratch = |dir: PathBuf, state: Option<PathBuf>, signature: [u8; 32]| fast::spill::Config {
+        fast: fast_of(&dir),
         dir,
         state,
         signature,
@@ -463,8 +481,12 @@ fn resume_partition(
         Some(d) => d.join(format!("{name}.partitions")),
         None => cache.dir.clone(),
     };
+    let fast_dir = scratch(dir.clone(), None, [0; 32]).fast.map(|(d, _)| d);
     let clean = |cache: &checkpoint::Cache| -> std::io::Result<()> {
-        for d in [&dir, &cache.dir] {
+        for d in [Some(&dir), Some(&cache.dir), fast_dir.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if !d.try_exists()? {
                 continue;
             }
