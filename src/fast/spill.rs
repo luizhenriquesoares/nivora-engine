@@ -280,55 +280,196 @@ fn color_inverse(p: &mut [u8], at: usize, prev: &mut [u16; 3]) {
     }
 }
 
+// 8x8 byte transpose of eight little-endian words: byte b of word a becomes
+// byte a of word b. Three rounds of masked swaps (blocks of 4, 2, 1 bytes),
+// all in general registers, so it runs the same on ARM and x86.
+#[inline(always)]
+fn transpose8(r: &mut [u64; 8]) {
+    const M: [(usize, u64); 3] = [
+        (4, 0x0000_0000_FFFF_FFFF),
+        (2, 0x0000_FFFF_0000_FFFF),
+        (1, 0x00FF_00FF_00FF_00FF),
+    ];
+    for (s, mask) in M {
+        for a in 0..8 {
+            if a & s == 0 {
+                let t = ((r[a] >> (8 * s)) ^ r[a + s]) & mask;
+                r[a + s] ^= t;
+                r[a] ^= t << (8 * s);
+            }
+        }
+    }
+}
+
+// 16x16 byte transpose in NEON registers: four rounds of TRN1/TRN2 at
+// element widths of 1, 2, 4 and 8 bytes. Row b of the input ends up as
+// column b of the output.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+    #[inline(always)]
+    unsafe fn transpose16(r: &mut [uint8x16_t; 16]) {
+        unsafe {
+            for a in (0..16).step_by(2) {
+                let (x, y) = (r[a], r[a + 1]);
+                r[a] = vtrn1q_u8(x, y);
+                r[a + 1] = vtrn2q_u8(x, y);
+            }
+            for a in (0..16).filter(|a| a & 2 == 0) {
+                let (x, y) = (vreinterpretq_u16_u8(r[a]), vreinterpretq_u16_u8(r[a + 2]));
+                r[a] = vreinterpretq_u8_u16(vtrn1q_u16(x, y));
+                r[a + 2] = vreinterpretq_u8_u16(vtrn2q_u16(x, y));
+            }
+            for a in (0..16).filter(|a| a & 4 == 0) {
+                let (x, y) = (vreinterpretq_u32_u8(r[a]), vreinterpretq_u32_u8(r[a + 4]));
+                r[a] = vreinterpretq_u8_u32(vtrn1q_u32(x, y));
+                r[a + 4] = vreinterpretq_u8_u32(vtrn2q_u32(x, y));
+            }
+            for a in 0..8 {
+                let (x, y) = (vreinterpretq_u64_u8(r[a]), vreinterpretq_u64_u8(r[a + 8]));
+                r[a] = vreinterpretq_u8_u64(vtrn1q_u64(x, y));
+                r[a + 8] = vreinterpretq_u8_u64(vtrn2q_u64(x, y));
+            }
+        }
+    }
+    /// Sixteen rows of `src`, `pitch_src` apart, to sixteen rows of `dst`,
+    /// `pitch_dst` apart, transposed. Both ranges are checked first.
+    #[inline(always)]
+    pub(super) fn tile(src: &[u8], s0: usize, ps: usize, dst: &mut [u8], d0: usize, pd: usize) {
+        assert!(s0 + 15 * ps + 16 <= src.len() && d0 + 15 * pd + 16 <= dst.len());
+        // SAFETY: the assert covers every load and store below, and NEON is
+        // part of the aarch64 baseline.
+        unsafe {
+            let mut r = [vdupq_n_u8(0); 16];
+            for (k, v) in r.iter_mut().enumerate() {
+                *v = vld1q_u8(src.as_ptr().add(s0 + k * ps));
+            }
+            transpose16(&mut r);
+            for (k, v) in r.iter().enumerate() {
+                vst1q_u8(dst.as_mut_ptr().add(d0 + k * pd), *v);
+            }
+        }
+    }
+}
+
+/// Eight rows of `src` to eight rows of `dst`, transposed, as words.
+#[inline(always)]
+fn tile8(src: &[u8], s0: usize, ps: usize, dst: &mut [u8], d0: usize, pd: usize) {
+    let mut r = [0u64; 8];
+    for (k, v) in r.iter_mut().enumerate() {
+        *v = get64(src, s0 + k * ps);
+    }
+    transpose8(&mut r);
+    for (k, v) in r.iter().enumerate() {
+        dst[d0 + k * pd..d0 + k * pd + 8].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Moves bytes between records (`rows`, `w` bytes each, the first being
+/// record `i`) and planes (`t`, `w` planes of `n` bytes). `to` picks the
+/// direction. Tiles of 16x16 bytes in NEON, then 8x8 in words, then bytes.
+#[inline(always)]
+fn shuffle(rows: &mut [u8], t: &mut [u8], i: usize, n: usize, w: usize, to: bool) {
+    let m = rows.len() / w;
+    let mut b = 0;
+    while b < m {
+        let g = if cfg!(target_arch = "aarch64") && m - b >= 16 {
+            16
+        } else if m - b >= 8 {
+            8
+        } else {
+            1
+        };
+        let mut j = 0;
+        #[cfg(target_arch = "aarch64")]
+        if g == 16 {
+            while j + 16 <= w {
+                if to {
+                    neon::tile(rows, b * w + j, w, t, j * n + i + b, n);
+                } else {
+                    neon::tile(t, j * n + i + b, n, rows, b * w + j, w);
+                }
+                j += 16;
+            }
+        }
+        if g >= 8 {
+            while j + 8 <= w {
+                for h in (0..g).step_by(8) {
+                    if to {
+                        tile8(rows, (b + h) * w + j, w, t, j * n + i + b + h, n);
+                    } else {
+                        tile8(t, j * n + i + b + h, n, rows, (b + h) * w + j, w);
+                    }
+                }
+                j += 8;
+            }
+        }
+        for j in j..w {
+            for h in 0..g {
+                if to {
+                    t[j * n + i + b + h] = rows[(b + h) * w + j];
+                } else {
+                    rows[(b + h) * w + j] = t[j * n + i + b + h];
+                }
+            }
+        }
+        b += g;
+    }
+}
+
+#[inline(always)]
+fn zig32(d: i32) -> u32 {
+    ((d << 1) ^ (d >> 31)) as u32
+}
+#[inline(always)]
+fn unzig32(z: u32) -> i32 {
+    ((z >> 1) as i32) ^ -((z & 1) as i32)
+}
+#[inline(always)]
+fn get32(p: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+}
+#[inline(always)]
+fn get64(p: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(p[at..at + 8].try_into().unwrap())
+}
+
 // Columns compress far better than interleaved records. Coordinates and GPS
 // time are stored as zigzag differences (GPS as its bit pattern), colour as
 // differences between channels and records (see `color_forward`), every
-// other byte position as its own plane.
+// other byte position as its own plane. Plane j holds byte j of every
+// transformed record, so the codec is a per-record transform plus a byte
+// transpose (`shuffle`), done sixteen records at a time while they are
+// still in L1.
 fn encode_block(raw: &[u8], codec: Codec) -> std::io::Result<Vec<u8>> {
     let w = codec.w;
     let n = raw.len() / w;
     let mut t = vec![0u8; raw.len()];
-    for k in 0..3 {
-        let mut prev = 0i32;
-        let (a, rest) = t[4 * k * n..].split_at_mut(n);
-        let (b, rest) = rest.split_at_mut(n);
-        let (c, rest) = rest.split_at_mut(n);
-        let d = &mut rest[..n];
-        for (i, p) in raw.chunks_exact(w).enumerate() {
-            let v = i32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap());
-            let delta = v.wrapping_sub(prev);
-            prev = v;
-            let z = ((delta << 1) ^ (delta >> 31)) as u32;
-            a[i] = z as u8;
-            b[i] = (z >> 8) as u8;
-            c[i] = (z >> 16) as u8;
-            d[i] = (z >> 24) as u8;
-        }
-    }
-    for (j, plane) in t[12 * n..].chunks_exact_mut(n.max(1)).enumerate() {
-        for (dst, p) in plane.iter_mut().zip(raw.chunks_exact(w)) {
-            *dst = p[12 + j];
-        }
-    }
-    if let Some(at) = codec.gps {
-        let mut prev = 0u64;
-        for (i, p) in raw.chunks_exact(w).enumerate() {
-            let v = u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
-            let d = v.wrapping_sub(prev) as i64;
-            prev = v;
-            let z = ((d << 1) ^ (d >> 63)) as u64;
-            for k in 0..8 {
-                t[(at + k) * n + i] = (z >> (8 * k)) as u8;
+    // Sixteen transformed records at a time, transposed while still in L1.
+    let mut x = vec![0u8; 16 * w];
+    let mut prev = [0i32; 3];
+    let mut gps = 0u64;
+    let mut rgb = [0u16; 3];
+    for (g, rows) in raw.chunks(16 * w).enumerate() {
+        let x = &mut x[..rows.len()];
+        x.copy_from_slice(rows);
+        for (p, q) in rows.chunks_exact(w).zip(x.chunks_exact_mut(w)) {
+            for k in 0..3 {
+                let v = get32(p, 4 * k) as i32;
+                q[4 * k..4 * k + 4].copy_from_slice(&zig32(v.wrapping_sub(prev[k])).to_le_bytes());
+                prev[k] = v;
+            }
+            if let Some(at) = codec.gps {
+                let v = get64(p, at);
+                let d = v.wrapping_sub(gps) as i64;
+                gps = v;
+                q[at..at + 8].copy_from_slice(&(((d << 1) ^ (d >> 63)) as u64).to_le_bytes());
+            }
+            if let Some(at) = codec.color {
+                q[at..at + 6].copy_from_slice(&color_forward(p, at, &mut rgb));
             }
         }
-    }
-    if let Some(at) = codec.color {
-        let mut prev = [0u16; 3];
-        for (i, p) in raw.chunks_exact(w).enumerate() {
-            for (k, byte) in color_forward(p, at, &mut prev).into_iter().enumerate() {
-                t[(at + k) * n + i] = byte;
-            }
-        }
+        shuffle(x, &mut t, 16 * g, n, w, true);
     }
     // Compress straight behind the 16-byte header: no second copy of the body.
     let mut out = vec![0u8; 16 + zstd::zstd_safe::compress_bound(t.len())];
@@ -348,39 +489,25 @@ fn decode_block(body: &[u8], n: usize, codec: Codec) -> std::io::Result<Vec<u8>>
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut raw = vec![0u8; n * w];
-    for k in 0..3 {
-        let mut prev = 0i32;
-        let planes = &t[4 * k * n..4 * (k + 1) * n];
-        for (i, p) in raw.chunks_exact_mut(w).enumerate() {
-            let z = u32::from_le_bytes([
-                planes[i],
-                planes[n + i],
-                planes[2 * n + i],
-                planes[3 * n + i],
-            ]);
-            let delta = ((z >> 1) as i32) ^ -((z & 1) as i32);
-            prev = prev.wrapping_add(delta);
-            p[4 * k..4 * k + 4].copy_from_slice(&prev.to_le_bytes());
+    let mut t = t;
+    shuffle(&mut raw, &mut t, 0, n, w, false);
+    drop(t);
+    let mut prev = [0i32; 3];
+    let mut gps = 0u64;
+    let mut rgb = [0u16; 3];
+    for p in raw.chunks_exact_mut(w) {
+        for k in 0..3 {
+            prev[k] = prev[k].wrapping_add(unzig32(get32(p, 4 * k)));
+            p[4 * k..4 * k + 4].copy_from_slice(&prev[k].to_le_bytes());
         }
-    }
-    for (j, plane) in t[12 * n..].chunks_exact(n.max(1)).enumerate() {
-        for (src, p) in plane.iter().zip(raw.chunks_exact_mut(w)) {
-            p[12 + j] = *src;
-        }
-    }
-    if let Some(at) = codec.gps {
-        let mut prev = 0u64;
-        for p in raw.chunks_exact_mut(w) {
-            let z = u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+        if let Some(at) = codec.gps {
+            let z = get64(p, at);
             let d = ((z >> 1) as i64) ^ -((z & 1) as i64);
-            prev = prev.wrapping_add(d as u64);
-            p[at..at + 8].copy_from_slice(&prev.to_le_bytes());
+            gps = gps.wrapping_add(d as u64);
+            p[at..at + 8].copy_from_slice(&gps.to_le_bytes());
         }
-    }
-    if let Some(at) = codec.color {
-        let mut prev = [0u16; 3];
-        for p in raw.chunks_exact_mut(w) {
-            color_inverse(p, at, &mut prev);
+        if let Some(at) = codec.color {
+            color_inverse(p, at, &mut rgb);
         }
     }
     Ok(raw)
@@ -1879,6 +2006,121 @@ pub(super) fn run<W: Durable>(
 }
 
 #[cfg(test)]
+mod reference {
+    //! The previous plane-by-plane codec, kept to prove the fast one
+    //! writes and reads the same bytes.
+    use super::*;
+    // Columns compress far better than interleaved records. Coordinates and GPS
+    // time are stored as zigzag differences (GPS as its bit pattern), colour as
+    // differences between channels and records (see `color_forward`), every
+    // other byte position as its own plane.
+    pub(super) fn encode_block_ref(raw: &[u8], codec: Codec) -> std::io::Result<Vec<u8>> {
+        let w = codec.w;
+        let n = raw.len() / w;
+        let mut t = vec![0u8; raw.len()];
+        for k in 0..3 {
+            let mut prev = 0i32;
+            let (a, rest) = t[4 * k * n..].split_at_mut(n);
+            let (b, rest) = rest.split_at_mut(n);
+            let (c, rest) = rest.split_at_mut(n);
+            let d = &mut rest[..n];
+            for (i, p) in raw.chunks_exact(w).enumerate() {
+                let v = i32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap());
+                let delta = v.wrapping_sub(prev);
+                prev = v;
+                let z = ((delta << 1) ^ (delta >> 31)) as u32;
+                a[i] = z as u8;
+                b[i] = (z >> 8) as u8;
+                c[i] = (z >> 16) as u8;
+                d[i] = (z >> 24) as u8;
+            }
+        }
+        for (j, plane) in t[12 * n..].chunks_exact_mut(n.max(1)).enumerate() {
+            for (dst, p) in plane.iter_mut().zip(raw.chunks_exact(w)) {
+                *dst = p[12 + j];
+            }
+        }
+        if let Some(at) = codec.gps {
+            let mut prev = 0u64;
+            for (i, p) in raw.chunks_exact(w).enumerate() {
+                let v = u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+                let d = v.wrapping_sub(prev) as i64;
+                prev = v;
+                let z = ((d << 1) ^ (d >> 63)) as u64;
+                for k in 0..8 {
+                    t[(at + k) * n + i] = (z >> (8 * k)) as u8;
+                }
+            }
+        }
+        if let Some(at) = codec.color {
+            let mut prev = [0u16; 3];
+            for (i, p) in raw.chunks_exact(w).enumerate() {
+                for (k, byte) in color_forward(p, at, &mut prev).into_iter().enumerate() {
+                    t[(at + k) * n + i] = byte;
+                }
+            }
+        }
+        // Compress straight behind the 16-byte header: no second copy of the body.
+        let mut out = vec![0u8; 16 + zstd::zstd_safe::compress_bound(t.len())];
+        let len = zstd::bulk::compress_to_buffer(&t, &mut out[16..], LEVEL)?;
+        drop(t);
+        out.truncate(16 + len);
+        let sum = hash(&out[16..]);
+        out[..4].copy_from_slice(&(n as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        out[8..16].copy_from_slice(&sum.to_le_bytes());
+        Ok(out)
+    }
+    pub(super) fn decode_block_ref(
+        body: &[u8],
+        n: usize,
+        codec: Codec,
+    ) -> std::io::Result<Vec<u8>> {
+        let w = codec.w;
+        let t = zstd::bulk::decompress(body, n * w)?;
+        if t.len() != n * w {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let mut raw = vec![0u8; n * w];
+        for k in 0..3 {
+            let mut prev = 0i32;
+            let planes = &t[4 * k * n..4 * (k + 1) * n];
+            for (i, p) in raw.chunks_exact_mut(w).enumerate() {
+                let z = u32::from_le_bytes([
+                    planes[i],
+                    planes[n + i],
+                    planes[2 * n + i],
+                    planes[3 * n + i],
+                ]);
+                let delta = ((z >> 1) as i32) ^ -((z & 1) as i32);
+                prev = prev.wrapping_add(delta);
+                p[4 * k..4 * k + 4].copy_from_slice(&prev.to_le_bytes());
+            }
+        }
+        for (j, plane) in t[12 * n..].chunks_exact(n.max(1)).enumerate() {
+            for (src, p) in plane.iter().zip(raw.chunks_exact_mut(w)) {
+                p[12 + j] = *src;
+            }
+        }
+        if let Some(at) = codec.gps {
+            let mut prev = 0u64;
+            for p in raw.chunks_exact_mut(w) {
+                let z = u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+                let d = ((z >> 1) as i64) ^ -((z & 1) as i64);
+                prev = prev.wrapping_add(d as u64);
+                p[at..at + 8].copy_from_slice(&prev.to_le_bytes());
+            }
+        }
+        if let Some(at) = codec.color {
+            let mut prev = [0u16; 3];
+            for p in raw.chunks_exact_mut(w) {
+                color_inverse(p, at, &mut prev);
+            }
+        }
+        Ok(raw)
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1915,6 +2157,125 @@ mod tests {
             }
         }
     }
+    // Pseudo-random records that still look like a point cloud: slowly
+    // drifting coordinates, GPS and colour, noisy remaining bytes.
+    fn cloud_block(n: usize, w: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut raw = vec![0u8; n * w];
+        let mut xyz = [0i32; 3];
+        let mut gps = 1.0e9f64;
+        for p in raw.chunks_exact_mut(w) {
+            for (k, v) in xyz.iter_mut().enumerate() {
+                *v = v.wrapping_add((next() % 2001) as i32 - 1000);
+                p[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for b in &mut p[12..] {
+                *b = next() as u8;
+            }
+            if w >= 38 {
+                gps += (next() % 100) as f64 * 1e-6;
+                p[22..30].copy_from_slice(&gps.to_bits().to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn codec_matches_reference_bytes() {
+        for w in [12, 20, 26, 30, 34, 36, 38, 42, 64] {
+            for n in [1, 5, 7, 8, 9, 63, 64, 100, 1000, 4099] {
+                let raw = cloud_block(n, w, (w * 7919 + n) as u64);
+                let layouts = [(None, None), (Some(22), Some(30))];
+                for (gps, color) in layouts.into_iter().filter(|l| l.0.is_none() || w >= 36) {
+                    let codec = Codec { w, gps, color };
+                    let new = encode_block(&raw, codec).unwrap();
+                    let old = reference::encode_block_ref(&raw, codec).unwrap();
+                    assert_eq!(new, old, "w={w} n={n}");
+                    assert_eq!(
+                        decode_block(&new[16..], n, codec).unwrap(),
+                        raw,
+                        "w={w} n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transpose8_is_a_transpose() {
+        let mut r = [0u64; 8];
+        for (a, v) in r.iter_mut().enumerate() {
+            *v = u64::from_le_bytes(core::array::from_fn(|b| (a * 8 + b) as u8));
+        }
+        transpose8(&mut r);
+        for (b, v) in r.iter().enumerate() {
+            assert_eq!(
+                v.to_le_bytes(),
+                core::array::from_fn::<u8, 8, _>(|a| (a * 8 + b) as u8)
+            );
+        }
+    }
+
+    /// Codec speed, old against new: `cargo test --release codec_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn codec_speed() {
+        let (n, w) = (100_000, 42);
+        let raw = cloud_block(n, w, 42);
+        let codec = Codec {
+            w,
+            gps: Some(22),
+            color: Some(30),
+        };
+        let block = encode_block(&raw, codec).unwrap();
+        let t = zstd::bulk::decompress(&block[16..], n * w).unwrap();
+        let reps = 200;
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            f();
+            let now = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            let s = now.elapsed().as_secs_f64();
+            println!("{name:>22}: {:7.0} MB/s", (reps * n * w) as f64 / s / 1e6);
+        };
+        time("encode new", &mut || {
+            drop(std::hint::black_box(encode_block(&raw, codec).unwrap()))
+        });
+        time("encode old", &mut || {
+            drop(std::hint::black_box(
+                reference::encode_block_ref(&raw, codec).unwrap(),
+            ))
+        });
+        time("decode new", &mut || {
+            drop(std::hint::black_box(
+                decode_block(&block[16..], n, codec).unwrap(),
+            ))
+        });
+        time("decode old", &mut || {
+            drop(std::hint::black_box(
+                reference::decode_block_ref(&block[16..], n, codec).unwrap(),
+            ))
+        });
+        time("zstd decompress only", &mut || {
+            drop(std::hint::black_box(
+                zstd::bulk::decompress(&block[16..], n * w).unwrap(),
+            ))
+        });
+        let mut out = vec![0u8; n * w];
+        let mut t = t;
+        time("planes to records only", &mut || {
+            shuffle(&mut out, &mut t, 0, n, w, false);
+            std::hint::black_box(&out);
+        });
+    }
+
     #[test]
     fn budgets_stay_inside_hint() {
         let (pool, part) = budgets(Some(1024), 36, 100_000);
