@@ -23,6 +23,9 @@ const NONE: u32 = u32::MAX;
 // 04: one log of segments instead of a file per partition; GPS time and
 // colour stored as deltas. A state of an older format starts over.
 const MAGIC: &[u8; 8] = b"NIVSPL04";
+/// zstd level of scratch blocks. On real tiles level 3 is 3–4% smaller than
+/// level 1 and no slower, because less data reaches the disk.
+const LEVEL: i32 = 3;
 
 pub struct Config {
     /// Directory that holds the partition files.
@@ -317,7 +320,7 @@ fn encode_block(raw: &[u8], codec: Codec) -> std::io::Result<Vec<u8>> {
     }
     // Compress straight behind the 16-byte header: no second copy of the body.
     let mut out = vec![0u8; 16 + zstd::zstd_safe::compress_bound(t.len())];
-    let len = zstd::bulk::compress_to_buffer(&t, &mut out[16..], 1)?;
+    let len = zstd::bulk::compress_to_buffer(&t, &mut out[16..], LEVEL)?;
     drop(t);
     out.truncate(16 + len);
     let sum = hash(&out[16..]);
