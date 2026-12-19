@@ -69,6 +69,57 @@ detected by its checksum and the conversion restarts from the beginning.
 
 [Design, measurements and limitations](benchmark/v08/README.md)
 
+### How the partition route works
+
+```mermaid
+flowchart LR
+  subgraph IN[1. Input]
+    A[/LAZ 1.4, PF6 to PF8/] --> B[Parallel decode<br/>one LAZ chunk per core, by layer]
+    B --> H[Header and CRS<br/>bounds, scale, WKT]
+  end
+  subgraph P1[2. Pass 1: route]
+    S[Density sample<br/>Morton codes of a thin sample plan the octree] --> R[Octree router<br/>every point to one partition, occupancy grids in inner nodes]
+    R --> SE[Seal<br/>drop the grids, checkpoint]
+  end
+  subgraph SC[3. Scratch]
+    C[Codec<br/>XYZ, GPS and colour deltas, 16x16 NEON transpose, zstd 3] --> L[Sequential log<br/>256 MiB segments, extents per partition]
+    L --> D[(Two drives<br/>internal SSD up to N GiB, the rest on the scratch dir)]
+  end
+  subgraph P2[4. Pass 2: build]
+    LO[Load partitions<br/>in octree order, gathered reads] --> N[Build nodes<br/>per-level sampling, up to 100k points]
+    N --> E[Encode LAZ<br/>by layer, one node per core]
+  end
+  subgraph OUT[5. Output]
+    W[Ordered COPC writer] --> HI[Hierarchy<br/>entry log with SHA-256, streamed chunk table]
+    HI --> O[/out.copc.laz/]
+  end
+  B -- points --> S
+  R -- blocks per partition --> C
+  D -- read back --> LO
+  E -- finished nodes --> W
+```
+
+Across every stage: `--ram-mib` splits one budget between batches,
+partitions and buffers; with `--resume` the state (`NIVSPL06`) is
+checkpointed as a stream and `kill -9` at any point resumes to a
+byte-identical COPC; a rayon pool runs one block or node per core.
+`--fast-spill-dir DIR --fast-spill-gib N` puts up to N GiB of scratch on a
+faster drive, always leaving 4 GiB free there.
+
+**First 80 GB run.** A synthetic mosaic of 515 Anoeta copies (86 GB LAZ,
+21.7 billion points) became a 97 GB COPC with 800,552 nodes in 6 h 50 min
+on a MacBook Air M4 writing scratch to a USB hard disk, with a 1,863 MiB
+peak RSS under `--ram-mib 1024`. That run used the build before the
+sequential scratch log, the entry log, dropped grids and the NEON codec.
+
+**Where the time goes.** On a hard disk the CPU sat about 96% idle:
+scratch I/O is the limit. On an SSD the CPU is the limit, and about 80%
+of it is LAZ arithmetic decoding and encoding, which is sequential bit by
+bit. Dropping the routing grids at the seal made the second-pass
+checkpoint 97% smaller on a real tile. The NEON codec decodes scratch
+63% faster (1.6 to 2.6 GB/s) and saves about 10% of total CPU on a
+4-tile ICGC cloud, with identical output.
+
 ## Adaptive compact conversion · v0.7.0
 
 Compact mode now schedules adjacent octants together when their records and
