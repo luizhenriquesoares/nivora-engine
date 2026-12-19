@@ -1381,6 +1381,7 @@ pub(super) fn run<W: Durable>(
                 "sampled_points={sampled} sample_ms={}",
                 now.elapsed().as_millis()
             );
+            trace!("sampled");
         }
         // One block per worker in each batch.
         let stride = stride.min(rayon::current_num_threads()).max(1);
@@ -1484,7 +1485,9 @@ pub(super) fn run<W: Durable>(
             eprintln!("checkpoint partitions sealed");
         }
         router.plan = Vec::new();
+        trace!("first pass end");
         release_unused();
+        trace!("after release");
         eprintln!(
             "first_pass_ms={} first_pass_peak_rss_mib={}",
             pass.elapsed().as_millis(),
