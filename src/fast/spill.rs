@@ -7,20 +7,22 @@
 //! buffer pool and leave it as compressed column blocks. The second pass
 //! loads one bounded partition at a time and emits nodes in tree order,
 //! so the result matches the other routes byte for byte.
+use super::store::{Extent, Ranges, Store};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::OpenOptions,
-    io::{BufReader, Read},
+    io::Read,
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 // Above the leaf limit, so a planned split usually replays from memory.
 const FLUSH: usize = 131_072;
 const NONE: u32 = u32::MAX;
-// 03: GPS time and colour stored as deltas. A state of an older format starts over.
-const MAGIC: &[u8; 8] = b"NIVSPL03";
+// 04: one log of segments instead of a file per partition; GPS time and
+// colour stored as deltas. A state of an older format starts over.
+const MAGIC: &[u8; 8] = b"NIVSPL04";
 
 pub struct Config {
     /// Directory that holds the partition files.
@@ -171,8 +173,9 @@ pub(super) struct Router {
     staged: Vec<Job>,
     todo: Vec<usize>,
     next_file: u32,
-    garbage: Vec<u32>,
-    dirty: std::collections::HashSet<u32>,
+    /// Where the blocks of every partition live. Shared with the writer
+    /// that runs next to routing.
+    store: Arc<Mutex<Store>>,
     live: u64,
     peak: u64,
     written: u64,
@@ -369,15 +372,15 @@ fn decode_block(body: &[u8], n: usize, codec: Codec) -> std::io::Result<Vec<u8>>
 }
 
 struct Blocks {
-    r: BufReader<File>,
+    r: Ranges,
     left: u64,
 }
 impl Blocks {
-    fn open(path: &Path, len: u64) -> Result<Self> {
-        Ok(Self {
-            r: BufReader::with_capacity(1 << 20, File::open(path)?),
+    fn new(dir: &Path, extents: Vec<Extent>, len: u64) -> Self {
+        Self {
+            r: Ranges::new(dir, extents),
             left: len,
-        })
+        }
     }
     fn next(&mut self) -> Result<Option<(usize, Vec<u8>)>> {
         if self.left == 0 {
@@ -462,35 +465,41 @@ fn hashed_writer_matches_a_buffered_state() -> std::io::Result<()> {
 
 struct Job {
     slot: usize,
-    path: PathBuf,
+    file: u32,
     blocks: Vec<Vec<u8>>,
 }
-fn write_jobs(jobs: &[Job], codec: Codec) -> std::result::Result<Vec<(usize, u64)>, String> {
-    jobs.par_iter()
+/// Compress the jobs in parallel, then append them to the log one after the
+/// other: the drive sees one sequential stream.
+fn write_jobs(
+    jobs: &[Job],
+    codec: Codec,
+    store: &Mutex<Store>,
+) -> std::result::Result<Vec<(usize, u64)>, String> {
+    let encoded: Vec<Vec<u8>> = jobs
+        .par_iter()
         .map(|job| {
-            let run = || -> std::io::Result<u64> {
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&job.path)?;
-                let mut bytes = 0u64;
-                for raw in &job.blocks {
-                    let block = encode_block(raw, codec)?;
-                    f.write_all(&block)?;
-                    bytes += block.len() as u64;
-                }
-                Ok(bytes)
-            };
-            run()
-                .map(|bytes| (job.slot, bytes))
-                .map_err(|e| e.to_string())
+            let mut out = Vec::new();
+            for raw in &job.blocks {
+                out.extend_from_slice(&encode_block(raw, codec)?);
+            }
+            Ok(out)
+        })
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| e.to_string())?;
+    let mut store = store.lock().unwrap();
+    jobs.iter()
+        .zip(encoded)
+        .map(|(job, bytes)| {
+            store.append(job.file, &bytes).map_err(|e| e.to_string())?;
+            Ok((job.slot, bytes.len() as u64))
         })
         .collect()
 }
 
 // Load one partition as packed blocks of exactly BLOCK records.
 fn load(
-    path: &Path,
+    dir: &Path,
+    extents: Vec<Extent>,
     disk: u64,
     count: u64,
     w: usize,
@@ -500,7 +509,7 @@ fn load(
     let mut out = Vec::with_capacity(left.div_ceil(BLOCK));
     let mut cur = Vec::with_capacity(left.min(BLOCK) * w);
     let codec = Codec::of(h);
-    let mut blocks = Blocks::open(path, disk)?;
+    let mut blocks = Blocks::new(dir, extents, disk);
     loop {
         let mut batch = Vec::new();
         while batch.len() < 16 {
@@ -557,8 +566,12 @@ pub(super) struct Resume {
 }
 
 impl Router {
-    fn path(&self, file: u32) -> PathBuf {
-        self.cfg.dir.join(format!("s-{file}"))
+    fn blocks(&self, file: u32, disk: u64) -> Blocks {
+        Blocks::new(
+            &self.cfg.dir,
+            self.store.lock().unwrap().extents(file),
+            disk,
+        )
     }
     // Estimated points inside a node, from the sorted sample of Morton codes.
     fn estimate(&self, key: VoxelKey) -> f64 {
@@ -599,6 +612,7 @@ impl Router {
         limit: usize,
         points: u64,
     ) -> Result<(Self, Option<Resume>)> {
+        let cfg_dir = cfg.dir.clone();
         let mut r = Self {
             cfg,
             width: codec.w,
@@ -616,8 +630,7 @@ impl Router {
             staged: Vec::new(),
             todo: Vec::new(),
             next_file: 0,
-            garbage: Vec::new(),
-            dirty: Default::default(),
+            store: Arc::new(Mutex::new(Store::new(cfg_dir.clone()))),
             live: 0,
             peak: 0,
             written: 0,
@@ -636,30 +649,26 @@ impl Router {
             r.slots.clear();
             r.next_file = 0;
             r.live = 0;
+            *r.store.lock().unwrap() = Store::new(cfg_dir);
             r.sweep()?;
             r.slot(VoxelKey::root());
         }
         Ok((r, resume))
     }
-    // Remove partition files that the current state does not reference.
+    // Remove scratch files that the current state does not reference: log
+    // segments it does not know and per-partition files of older versions.
     fn sweep(&self) -> Result<()> {
-        let known: std::collections::HashSet<String> = self
-            .slots
-            .iter()
-            .filter(|s| s.disk > 0)
-            .map(|s| format!("s-{}", s.file))
-            .collect();
         for entry in std::fs::read_dir(&self.cfg.dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name
                 .strip_prefix("s-")
                 .is_some_and(|s| s.parse::<u32>().is_ok())
-                && !known.contains(&name)
             {
                 std::fs::remove_file(entry.path())?;
             }
         }
+        self.store.lock().unwrap().sweep()?;
         Ok(())
     }
     #[inline]
@@ -797,7 +806,7 @@ impl Router {
             let k = *at.entry(i).or_insert_with(|| {
                 self.staged.push(Job {
                     slot: i,
-                    path: self.cfg.dir.join(format!("s-{}", self.slots[i].file)),
+                    file: self.slots[i].file,
                     blocks: Vec::new(),
                 });
                 self.staged.len() - 1
@@ -812,9 +821,6 @@ impl Router {
             s.disk += bytes;
             self.live += bytes;
             self.written += bytes;
-            if self.cfg.state.is_some() {
-                self.dirty.insert(s.file);
-            }
         }
         self.peak = self.peak.max(self.live);
     }
@@ -822,7 +828,7 @@ impl Router {
     fn write_ready(&mut self) -> Result<()> {
         self.stage();
         let jobs = self.take_staged();
-        let written = write_jobs(&jobs, self.codec)?;
+        let written = write_jobs(&jobs, self.codec, &self.store)?;
         self.settle(written);
         Ok(())
     }
@@ -831,10 +837,12 @@ impl Router {
         if bytes == 0 {
             return Ok(());
         }
-        if self.cfg.state.is_some() {
-            self.garbage.push(file);
-        } else {
-            std::fs::remove_file(self.path(file))?;
+        let mut store = self.store.lock().unwrap();
+        store.remove(file);
+        // With a state, segments go only after the next state no longer
+        // needs them.
+        if self.cfg.state.is_none() {
+            store.collect()?;
         }
         Ok(())
     }
@@ -845,7 +853,7 @@ impl Router {
         self.write_ready()?;
         let (file, disk) = (self.slots[i].file, self.slots[i].disk);
         self.begin_inner(i);
-        let mut blocks = Blocks::open(&self.path(file), disk)?;
+        let mut blocks = self.blocks(file, disk);
         let (w, codec) = (self.width, self.codec);
         loop {
             let mut batch = Vec::new();
@@ -1184,13 +1192,7 @@ impl Router {
             return Ok(());
         };
         let started = Instant::now();
-        for file in std::mem::take(&mut self.dirty) {
-            match OpenOptions::new().write(true).open(self.path(file)) {
-                Ok(f) => fsync(&f)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
+        self.store.lock().unwrap().sync()?;
         // The state streams to disk through the hash: it holds every grid, and
         // on large clouds a buffer of it would take hundreds of MiB.
         let tmp = path.with_extension("tmp");
@@ -1236,6 +1238,10 @@ impl Router {
                 }
             }
         }
+        self.store
+            .lock()
+            .unwrap()
+            .write_state(|bytes| b.extend_from_slice(bytes));
         let (units, base, pos, total, entries) = progress.unwrap_or((0, 0, 0, 0, &[]));
         for v in [units, base, pos, total, entries.len() as u64] {
             b.extend_from_slice(&v.to_le_bytes());
@@ -1248,13 +1254,8 @@ impl Router {
         if let Some(dir) = path.parent() {
             sync_dir(dir)?;
         }
-        // Only now is it safe to drop files the previous state still referenced.
-        for file in std::mem::take(&mut self.garbage) {
-            match std::fs::remove_file(self.path(file)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => (),
-            }
-        }
+        // Only now is it safe to drop segments the previous state referenced.
+        self.store.lock().unwrap().collect()?;
         self.save_cost = started.elapsed();
         Ok(())
     }
@@ -1378,6 +1379,15 @@ impl Router {
                 inner,
             });
         }
+        // Segments are cut back to the state here; later appends vanish.
+        let mut store = Store::new(self.cfg.dir.clone());
+        store.read_state(&mut |n| take(n).map(<[u8]>::to_vec).map_err(|e| e.to_string()))?;
+        for s in &slots {
+            let held: u64 = store.extents(s.file).iter().map(|e| e.len).sum();
+            if held != s.disk {
+                return Err("partition ranges do not match the recorded size".into());
+            }
+        }
         let mut v = [0u64; 5];
         for x in &mut v {
             *x = u64::from_le_bytes(take(8)?.try_into()?);
@@ -1390,30 +1400,19 @@ impl Router {
         self.live = live;
         self.grids = grids;
         self.grid_peak = grids;
-        // Later appends belong to work after this state. Cut them off.
-        // Files consumed before the state was written are already gone.
+        // Units the second pass committed before this state are done.
         let skip = if phase == 2 {
             self.consumed(v[0])
         } else {
             Default::default()
         };
-        for (i, s) in self.slots.iter().enumerate() {
-            if s.disk == 0 || skip.contains(&i) {
-                continue;
-            }
-            let f = OpenOptions::new().write(true).open(self.path(s.file))?;
-            let len = f.metadata()?.len();
-            if len < s.disk {
-                return Err("partition file is shorter than recorded".into());
-            }
-            if len > s.disk {
-                f.set_len(s.disk)?;
-            }
-        }
         for &i in &skip {
+            store.remove(self.slots[i].file);
             self.live -= self.slots[i].disk;
             self.slots[i].disk = 0;
         }
+        store.collect()?;
+        *self.store.lock().unwrap() = store;
         self.sweep()?;
         Ok(Resume {
             next_block,
@@ -1450,7 +1449,8 @@ impl Router {
     pub(super) fn finish(&self) {
         let inner = self.slots.iter().filter(|s| s.inner.is_some()).count();
         eprintln!(
-            "scratch_peak_bytes={} scratch_written_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
+            "scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
+            self.store.lock().unwrap().disk().1,
             self.peak,
             self.written,
             self.slots.len(),
@@ -1612,10 +1612,11 @@ pub(super) fn run<W: Durable>(
                     }
                 }
                 let jobs = router.take_staged();
+                let store = router.store.clone();
                 // Compressing what the previous batch retired overlaps with
                 // routing the current batch.
                 let (written, fed) = rayon::join(
-                    || write_jobs(&jobs, codec),
+                    || write_jobs(&jobs, codec, &store),
                     || -> std::result::Result<(), String> {
                         let views: Vec<(&[u8], &[u64])> = current
                             .iter()
@@ -1666,7 +1667,7 @@ pub(super) fn run<W: Durable>(
         count: u64,
         disk: u64,
         file: u32,
-        path: PathBuf,
+        extents: Vec<Extent>,
         inner: bool,
     }
     let units: Vec<Unit> = router
@@ -1680,12 +1681,13 @@ pub(super) fn run<W: Durable>(
                 count: s.count,
                 disk: s.disk,
                 file: s.file,
-                path: router.path(s.file),
+                extents: router.store.lock().unwrap().extents(s.file),
                 inner: s.inner.is_some(),
             }
         })
         .collect();
     let template: &Cloud = cloud;
+    let router_dir = router.cfg.dir.clone();
     // One partition is loaded and indexed while the previous one is encoded.
     // The rendezvous channel keeps at most two partitions in memory.
     type Built = (Cloud, Vec<Node>, Duration);
@@ -1697,7 +1699,15 @@ pub(super) fn run<W: Durable>(
         }
         let c = Cloud {
             pool: Pool::default(),
-            blocks: load(&u.path, u.disk, u.count, template.width, h).map_err(|e| e.to_string())?,
+            blocks: load(
+                &router_dir,
+                u.extents.clone(),
+                u.disk,
+                u.count,
+                template.width,
+                h,
+            )
+            .map_err(|e| e.to_string())?,
             width: template.width,
             low: template.low,
             scale: template.scale,

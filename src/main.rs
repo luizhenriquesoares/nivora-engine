@@ -459,8 +459,12 @@ fn resume_partition(
             for entry in fs::read_dir(d)? {
                 let p = entry?.path();
                 let f = p.file_name().unwrap().to_string_lossy().into_owned();
-                if f.strip_prefix("s-")
-                    .is_some_and(|s| s.parse::<u32>().is_ok())
+                let numbered = |prefix: &str| {
+                    f.strip_prefix(prefix)
+                        .is_some_and(|s| s.parse::<u32>().is_ok())
+                };
+                if numbered("s-")
+                    || numbered("l-")
                     || ["state", "state.tmp", "out.partial", "done", "manifest.json"]
                         .contains(&f.as_str())
                 {

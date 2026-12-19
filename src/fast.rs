@@ -3,6 +3,7 @@ use super::Result;
 mod group;
 mod refs;
 pub mod spill;
+mod store;
 mod stream;
 // Budget for packed leaves only. Leave room for index pages, the emitter,
 // decoder windows, OS allocator overhead and concurrent encoder state.
