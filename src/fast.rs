@@ -966,7 +966,17 @@ pub fn current_rss() -> u64 {
     }
 }
 pub(crate) fn release_unused() {
-    #[cfg(target_os = "macos")]
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: mimalloc is the global allocator; collect frees unused pages.
+        unsafe {
+            mi_collect(true);
+        }
+    }
+    #[cfg(all(target_os = "macos", not(feature = "mimalloc")))]
     {
         // Return free pages held by the macOS allocator between disjoint phases.
         unsafe extern "C" {

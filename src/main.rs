@@ -15,6 +15,9 @@ mod memtrace;
 #[cfg(feature = "memtrace")]
 #[global_allocator]
 static ALLOC: memtrace::Trace = memtrace::Trace;
+#[cfg(all(feature = "mimalloc", not(feature = "memtrace")))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod mosaic;
 mod replay;
 mod reuse;
@@ -550,7 +553,7 @@ static STAGED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 /// allocator starts, so a conversion re-executes itself once without it.
 /// The process keeps its ID; output is unchanged. NIVORA_KEEP_MALLOC_CACHE=1
 /// opts out.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "mimalloc")))]
 fn without_large_malloc_cache() {
     use std::os::unix::process::CommandExt;
     let converting = matches!(env::args().nth(1).as_deref(), Some("convert" | "replay"));
@@ -570,7 +573,7 @@ fn without_large_malloc_cache() {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "mimalloc")))]
     without_large_malloc_cache();
     #[cfg(feature = "memtrace")]
     memtrace::sample(1000);

@@ -12,9 +12,13 @@ rayon = "1"
 sha2 = "0.10"
 serde_json = "1"
 zstd = { version = "0.13", default-features = false }
+mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [features]
 memtrace = []
+# Experimental, off: mimalloc as the global allocator. On macOS it peaks
+# higher than the system allocator unless MIMALLOC_ARENA_RESERVE=0 is set.
+mimalloc = ["dep:mimalloc"]
 
 [profile.release]
 lto = "thin"
