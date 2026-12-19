@@ -1,68 +1,162 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="646" viewBox="0 0 1600 646" font-family="Arial, Helvetica, sans-serif">
-<title>Nivora Engine 0.3 · Local conversion</title>
-<desc>The CLI checks the source header, selects a parallel in-memory path or a disk-backed path, then checks the point count and COPC Info record before publishing the file.</desc>
-<rect width="1600" height="646" fill="#ffffff"/>
-<rect x="295" y="24" width="1010" height="598" rx="18" fill="#eff5ff" stroke="#5288dc" stroke-width="2"/>
-<text x="326" y="69" font-size="26" font-weight="bold" fill="#1e56a7">Nivora Engine 0.3  /  Local processing</text>
-<rect x="633" y="99" width="334" height="474" rx="16" stroke="#319867" stroke-width="2.5" stroke-dasharray="10 8" fill="none"/>
-<!-- Flow and arrowheads -->
-<g fill="none" stroke="#27374a" stroke-width="4" stroke-linejoin="round">
-<path d="M259 339 H327 M573 339 H609 V211 H645 M609 339 V457 H645"/>
-<path d="M948 211 H992 V339 H1019 M948 457 H992 V339 M1267 339 H1334"/>
-</g>
-<g fill="#27374a">
-<path d="M319 329l18 10-18 10z M638 201l18 10-18 10z M638 447l18 10-18 10z M1011 329l18 10-18 10z M1326 329l18 10-18 10z"/>
-</g>
-<g stroke-width="2">
-<rect x="18" y="221" width="241" height="236" rx="13" fill="#fff6ec" stroke="#f08b35"/>
-<rect x="337" y="221" width="236" height="236" rx="13" fill="white" stroke="#8ca1b9"/>
-<rect x="656" y="119" width="292" height="203" rx="12" fill="#fff6ec" stroke="#f08b35"/>
-<rect x="656" y="355" width="292" height="203" rx="12" fill="white" stroke="#8ca1b9"/>
-<rect x="1029" y="221" width="238" height="236" rx="13" fill="white" stroke="#8ca1b9"/>
-<rect x="1344" y="221" width="238" height="236" rx="13" fill="#fff6ec" stroke="#f08b35"/>
-</g>
-<!-- Storage, CLI, octree, scratch disk, integrity check and result -->
-<g fill="none" stroke="white" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round">
-<g transform="translate(101 246)">
-<rect width="76" height="76" fill="#759b10" stroke="none"/>
-<path d="M21 12h23l12 12v40H21z M43 12v14h13 M29 36h18 M29 45h18 M29 54h10"/>
-</g>
-<g transform="translate(417 246)">
-<rect width="76" height="76" fill="#ed7500" stroke="none"/>
-<path d="M12 16h52v44H12z M12 27h52 M22 36l8 7-8 7 M38 50h14"/>
-</g>
-<g transform="translate(770 134)">
-<rect width="64" height="64" fill="#ed7500" stroke="none"/>
-<path d="M25 9h14v12H25z M32 21v10 M10 42V31h44v11 M32 31v11 M5 42h11v12H5z M26 42h12v12H26z M48 42h11v12H48z"/>
-</g>
-<g transform="translate(770 370)">
-<rect width="64" height="64" fill="#a634c5" stroke="none"/>
-<ellipse cx="32" cy="16" rx="20" ry="7"/>
-<path d="M12 16v32c0 10 40 10 40 0V16 M12 32c0 10 40 10 40 0"/>
-</g>
-<g transform="translate(1110 246)">
-<rect width="76" height="76" fill="#366ac2" stroke="none"/>
-<path d="M38 10l23 9v17q0 17-23 30-23-13-23-30V19z M26 36l9 9 15-17"/>
-</g>
-<g transform="translate(1425 246)">
-<rect width="76" height="76" fill="#759b10" stroke="none"/>
-<path d="M15 25l23-13 23 13v26L38 64 15 51z M15 25l23 13 23-13 M38 38v26 M27 19l23 12v13"/>
-</g>
-</g>
-<g text-anchor="middle" fill="#17283c" font-weight="bold" font-size="25">
-<text x="139" y="361">1. LAS / LAZ</text>
-<text x="455" y="361">2. Inspect input</text>
-<text x="802" y="230">3A. In memory</text>
-<text x="802" y="466">3B. Disk-backed</text>
-<text x="1148" y="361">4. Verify output</text>
-<text x="1463" y="361">5. COPC</text>
-</g>
-<g text-anchor="middle" fill="#354a62" font-size="23">
-<text x="139" y="400">Local file</text><text x="139" y="431">Point formats 6–8</text>
-<text x="455" y="400">Header and CRS</text><text x="455" y="431">Memory estimate</text>
-<text x="802" y="266">Parallel reads</text><text x="802" y="296">Octree and LAZ encoding</text>
-<text x="802" y="502">Stream to scratch files</text><text x="802" y="532">Build with copc-writer</text>
-<text x="1148" y="400">Point count and</text><text x="1148" y="431">COPC Info record</text>
-<text x="1463" y="400">One indexed file</text><text x="1463" y="431">Ready for queries</text>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="880" viewBox="0 0 1600 880" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Nivora Engine v0.8 · partition route</title>
+<desc>One LAZ is decoded once, routed into adaptive octree partitions, stored as a compressed sequential scratch log on up to two drives, and read back in tree order to write a single COPC, under a fixed RAM budget with resumable checkpoints.</desc>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#8A8F98"/></marker></defs>
+<rect width="1600" height="880" fill="#FFFFFF"/>
+<text x="30" y="58" font-size="30" font-weight="700" fill="#1F2328">Nivora Engine v0.8 · partition route</text>
+<text x="30" y="90" font-size="16" fill="#5B6270">One LAZ in, one COPC out, two passes, a fixed RAM budget and resumable checkpoints</text>
+<rect x="30" y="120" width="284" height="540" rx="16" fill="#F4F5F7"/>
+<circle cx="60" cy="154" r="14" fill="#5B6270"/>
+<text x="60" y="159" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">1</text>
+<text x="84" y="160" font-size="18" font-weight="700" fill="#5B6270">Input</text>
+<text x="46" y="190" font-size="13" fill="#5B6270">read the source once</text>
+<rect x="44" y="210" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="44" y="222" width="4" height="56" rx="2" fill="#5B6270"/>
+<text x="60" y="236" font-size="15" font-weight="700" fill="#1F2328">LAZ 1.4</text>
+<text x="60" y="258" font-size="13" fill="#3A3F47">Point formats 6–8, one file of</text>
+<text x="60" y="276" font-size="13" fill="#3A3F47">any size, on SSD or HDD</text>
+<rect x="44" y="312" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="44" y="324" width="4" height="56" rx="2" fill="#5B6270"/>
+<text x="60" y="338" font-size="15" font-weight="700" fill="#1F2328">Parallel decode</text>
+<text x="60" y="360" font-size="13" fill="#3A3F47">One LAZ chunk per core, decoded</text>
+<text x="60" y="378" font-size="13" fill="#3A3F47">layer by layer</text>
+<line x1="172.0" y1="292" x2="172.0" y2="309" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="44" y="414" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="44" y="426" width="4" height="56" rx="2" fill="#5B6270"/>
+<text x="60" y="440" font-size="15" font-weight="700" fill="#1F2328">Density sample</text>
+<text x="60" y="462" font-size="13" fill="#3A3F47">Morton codes of a thin sample</text>
+<text x="60" y="480" font-size="13" fill="#3A3F47">plan the octree before routing</text>
+<line x1="172.0" y1="394" x2="172.0" y2="411" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<line x1="318" y1="390.0" x2="341" y2="390.0" stroke="#8A8F98" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="344" y="120" width="284" height="540" rx="16" fill="#EEF3FC"/>
+<circle cx="374" cy="154" r="14" fill="#2F5FC4"/>
+<text x="374" y="159" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">2</text>
+<text x="398" y="160" font-size="18" font-weight="700" fill="#2F5FC4">Pass 1 · Route</text>
+<text x="360" y="190" font-size="13" fill="#5B6270">spread points into partitions</text>
+<rect x="358" y="210" width="256" height="98" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="358" y="222" width="4" height="74" rx="2" fill="#2F5FC4"/>
+<text x="374" y="236" font-size="15" font-weight="700" fill="#1F2328">Octree router</text>
+<text x="374" y="258" font-size="13" fill="#3A3F47">Every point goes to one</text>
+<text x="374" y="276" font-size="13" fill="#3A3F47">partition; occupancy grids on</text>
+<text x="374" y="294" font-size="13" fill="#3A3F47">inner nodes keep the upper levels</text>
+<rect x="358" y="330" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="358" y="342" width="4" height="56" rx="2" fill="#2F5FC4"/>
+<text x="374" y="356" font-size="15" font-weight="700" fill="#1F2328">RAM pool</text>
+<text x="374" y="378" font-size="13" fill="#3A3F47">One buffer per partition; the</text>
+<text x="374" y="396" font-size="13" fill="#3A3F47">largest buffers are evicted first</text>
+<line x1="486.0" y1="310" x2="486.0" y2="327" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="358" y="432" width="256" height="98" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="358" y="444" width="4" height="74" rx="2" fill="#2F5FC4"/>
+<text x="374" y="458" font-size="15" font-weight="700" fill="#1F2328">Split</text>
+<text x="374" y="480" font-size="13" fill="#3A3F47">A full partition becomes an inner</text>
+<text x="374" y="498" font-size="13" fill="#3A3F47">node with eight children and</text>
+<text x="374" y="516" font-size="13" fill="#3A3F47">replays its points</text>
+<line x1="486.0" y1="412" x2="486.0" y2="429" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="358" y="552" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="358" y="564" width="4" height="56" rx="2" fill="#2F5FC4"/>
+<text x="374" y="578" font-size="15" font-weight="700" fill="#1F2328">Seal</text>
+<text x="374" y="600" font-size="13" fill="#3A3F47">Flush what is left, drop the</text>
+<text x="374" y="618" font-size="13" fill="#3A3F47">routing grids, checkpoint</text>
+<line x1="486.0" y1="532" x2="486.0" y2="549" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<line x1="632" y1="390.0" x2="655" y2="390.0" stroke="#8A8F98" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="658" y="120" width="284" height="540" rx="16" fill="#EDF7F0"/>
+<circle cx="688" cy="154" r="14" fill="#2A7F4A"/>
+<text x="688" y="159" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">3</text>
+<text x="712" y="160" font-size="18" font-weight="700" fill="#2A7F4A">Scratch</text>
+<text x="674" y="190" font-size="13" fill="#5B6270">compact, sequential, two drives</text>
+<rect x="672" y="210" width="256" height="98" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="672" y="222" width="4" height="74" rx="2" fill="#2A7F4A"/>
+<text x="688" y="236" font-size="15" font-weight="700" fill="#1F2328">Column codec</text>
+<text x="688" y="258" font-size="13" fill="#3A3F47">SIMD byte transpose (NEON /</text>
+<text x="688" y="276" font-size="13" fill="#3A3F47">SSE2), zigzag and deltas for GPS</text>
+<text x="688" y="294" font-size="13" fill="#3A3F47">time and colour, zstd 3</text>
+<rect x="672" y="330" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="672" y="342" width="4" height="56" rx="2" fill="#2A7F4A"/>
+<text x="688" y="356" font-size="15" font-weight="700" fill="#1F2328">Sequential log</text>
+<text x="688" y="378" font-size="13" fill="#3A3F47">Append-only 256 MiB segments</text>
+<text x="688" y="396" font-size="13" fill="#3A3F47">written in 4 MiB blocks</text>
+<line x1="800.0" y1="310" x2="800.0" y2="327" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="672" y="432" width="256" height="98" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="672" y="444" width="4" height="74" rx="2" fill="#2A7F4A"/>
+<text x="688" y="458" font-size="15" font-weight="700" fill="#1F2328">Two drives</text>
+<text x="688" y="480" font-size="13" fill="#3A3F47">Fast SSD up to --fast-spill-gib</text>
+<text x="688" y="498" font-size="13" fill="#3A3F47">with 4 GiB kept free; the rest on</text>
+<text x="688" y="516" font-size="13" fill="#3A3F47">--spill-dir</text>
+<line x1="800.0" y1="412" x2="800.0" y2="429" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="672" y="552" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="672" y="564" width="4" height="56" rx="2" fill="#2A7F4A"/>
+<text x="688" y="578" font-size="15" font-weight="700" fill="#1F2328">Extent index</text>
+<text x="688" y="600" font-size="13" fill="#3A3F47">Drive, segment, offset and length</text>
+<text x="688" y="618" font-size="13" fill="#3A3F47">of every block per partition</text>
+<line x1="800.0" y1="532" x2="800.0" y2="549" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<line x1="946" y1="390.0" x2="969" y2="390.0" stroke="#8A8F98" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="972" y="120" width="284" height="540" rx="16" fill="#FDF1E7"/>
+<circle cx="1002" cy="154" r="14" fill="#C0601A"/>
+<text x="1002" y="159" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">4</text>
+<text x="1026" y="160" font-size="18" font-weight="700" fill="#C0601A">Pass 2 · Build</text>
+<text x="988" y="190" font-size="13" fill="#5B6270">assemble nodes in tree order</text>
+<rect x="986" y="210" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="986" y="222" width="4" height="56" rx="2" fill="#C0601A"/>
+<text x="1002" y="236" font-size="15" font-weight="700" fill="#1F2328">Depth-first units</text>
+<text x="1002" y="258" font-size="13" fill="#3A3F47">Partitions in octree order; small</text>
+<text x="1002" y="276" font-size="13" fill="#3A3F47">neighbours are grouped</text>
+<rect x="986" y="312" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="986" y="324" width="4" height="56" rx="2" fill="#C0601A"/>
+<text x="1002" y="338" font-size="15" font-weight="700" fill="#1F2328">Loader thread</text>
+<text x="1002" y="360" font-size="13" fill="#3A3F47">Gathered reads for groups up to</text>
+<text x="1002" y="378" font-size="13" fill="#3A3F47">16 MiB, streamed reads otherwise</text>
+<line x1="1114.0" y1="292" x2="1114.0" y2="309" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="986" y="414" width="256" height="98" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="986" y="426" width="4" height="74" rx="2" fill="#C0601A"/>
+<text x="1002" y="440" font-size="15" font-weight="700" fill="#1F2328">Build nodes</text>
+<text x="1002" y="462" font-size="13" fill="#3A3F47">Decode scratch blocks and split</text>
+<text x="1002" y="480" font-size="13" fill="#3A3F47">points into COPC nodes level by</text>
+<text x="1002" y="498" font-size="13" fill="#3A3F47">level</text>
+<line x1="1114.0" y1="394" x2="1114.0" y2="411" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="986" y="534" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="986" y="546" width="4" height="56" rx="2" fill="#C0601A"/>
+<text x="1002" y="560" font-size="15" font-weight="700" fill="#1F2328">Encode LAZ</text>
+<text x="1002" y="582" font-size="13" fill="#3A3F47">One node per core, LAZ chunks in</text>
+<text x="1002" y="600" font-size="13" fill="#3A3F47">parallel</text>
+<line x1="1114.0" y1="514" x2="1114.0" y2="531" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<line x1="1260" y1="390.0" x2="1283" y2="390.0" stroke="#8A8F98" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="1286" y="120" width="284" height="540" rx="16" fill="#F2EFFC"/>
+<circle cx="1316" cy="154" r="14" fill="#5B3FC0"/>
+<text x="1316" y="159" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">5</text>
+<text x="1340" y="160" font-size="18" font-weight="700" fill="#5B3FC0">Output</text>
+<text x="1302" y="190" font-size="13" fill="#5B6270">one COPC, written in order</text>
+<rect x="1300" y="210" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="1300" y="222" width="4" height="56" rx="2" fill="#5B3FC0"/>
+<text x="1316" y="236" font-size="15" font-weight="700" fill="#1F2328">Ordered writer</text>
+<text x="1316" y="258" font-size="13" fill="#3A3F47">COPC chunks in tree order, 4 MiB</text>
+<text x="1316" y="276" font-size="13" fill="#3A3F47">writes</text>
+<rect x="1300" y="312" width="256" height="80" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="1300" y="324" width="4" height="56" rx="2" fill="#5B3FC0"/>
+<text x="1316" y="338" font-size="15" font-weight="700" fill="#1F2328">Hierarchy</text>
+<text x="1316" y="360" font-size="13" fill="#3A3F47">Append-only entry log; chunk</text>
+<text x="1316" y="378" font-size="13" fill="#3A3F47">table streamed at the end</text>
+<line x1="1428.0" y1="292" x2="1428.0" y2="309" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="1300" y="414" width="256" height="98" rx="10" fill="#FFFFFF" stroke="#DDE1E6"/>
+<rect x="1300" y="426" width="4" height="74" rx="2" fill="#5B3FC0"/>
+<text x="1316" y="440" font-size="15" font-weight="700" fill="#1F2328">out.copc.laz</text>
+<text x="1316" y="462" font-size="13" fill="#3A3F47">Byte-identical across runs,</text>
+<text x="1316" y="480" font-size="13" fill="#3A3F47">threads and resumes; opens in any</text>
+<text x="1316" y="498" font-size="13" fill="#3A3F47">COPC viewer</text>
+<line x1="1428.0" y1="394" x2="1428.0" y2="411" stroke="#8A8F98" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="30" y="700" font-size="13" font-weight="700" fill="#5B6270" letter-spacing="1">ACROSS EVERY STAGE</text>
+<rect x="30.0" y="716" width="500.0" height="104" rx="12" fill="#F4F5F7"/>
+<text x="48.0" y="746" font-size="15" font-weight="700" fill="#1F2328">RAM governor</text>
+<text x="48.0" y="770" font-size="13" fill="#3A3F47">--ram-mib splits one budget between batches, partitions and</text>
+<text x="48.0" y="788" font-size="13" fill="#3A3F47">buffers, and shrinks the pool when RSS nears the ceiling</text>
+<rect x="550.0" y="716" width="500.0" height="104" rx="12" fill="#F4F5F7"/>
+<text x="568.0" y="746" font-size="15" font-weight="700" fill="#1F2328">Checkpoints and resume</text>
+<text x="568.0" y="770" font-size="13" fill="#3A3F47">With --resume, state (NIVSPL06, SHA-256) and an entry log are</text>
+<text x="568.0" y="788" font-size="13" fill="#3A3F47">saved every --checkpoint-secs; kill -9 at any point resumes to</text>
+<text x="568.0" y="806" font-size="13" fill="#3A3F47">the same bytes</text>
+<rect x="1070.0" y="716" width="500.0" height="104" rx="12" fill="#F4F5F7"/>
+<text x="1088.0" y="746" font-size="15" font-weight="700" fill="#1F2328">Parallelism</text>
+<text x="1088.0" y="770" font-size="13" fill="#3A3F47">A rayon pool decodes, encodes and compresses one block or node</text>
+<text x="1088.0" y="788" font-size="13" fill="#3A3F47">per core; input decoding and scratch reads overlap the rest on</text>
+<text x="1088.0" y="806" font-size="13" fill="#3A3F47">their own threads</text>
+<text x="30" y="858" font-size="12" fill="#8A8F98">First 80 GB run: 21.7 billion points from one LAZ into a 97 GB COPC with 800,552 nodes. Details in the README.</text>
 </svg>
