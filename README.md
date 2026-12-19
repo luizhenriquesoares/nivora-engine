@@ -71,6 +71,8 @@ detected by its checksum and the conversion restarts from the beginning.
 
 ### How the partition route works
 
+![Nivora Engine v0.8: from LAZ to COPC](docs/architecture.png)
+
 ```mermaid
 flowchart LR
   subgraph IN[1. Input]
