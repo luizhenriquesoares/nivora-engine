@@ -1,7 +1,20 @@
+/// Heap and RSS checkpoint, printed only with `--features memtrace`.
+macro_rules! trace {
+    ($label:expr) => {
+        #[cfg(feature = "memtrace")]
+        crate::memtrace::mark($label);
+    };
+}
 mod bench;
 mod checkpoint;
 mod fast;
 mod layered;
+mod legacy;
+#[cfg(feature = "memtrace")]
+mod memtrace;
+#[cfg(feature = "memtrace")]
+#[global_allocator]
+static ALLOC: memtrace::Trace = memtrace::Trace;
 mod mosaic;
 mod replay;
 mod reuse;
@@ -137,6 +150,30 @@ fn run() -> Result<()> {
         .filter(|x| !x.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let start = Instant::now();
+    // Fail on a missing CRS before any legacy rewrite spends time on the input.
+    if wkt.is_none() {
+        let r = las::Reader::from_path(&input)?;
+        if r.header().get_wkt_crs_bytes().is_none() {
+            return Err(missing_wkt(r.header()).into());
+        }
+    }
+    // COPC needs point formats 6-8: legacy clouds are rewritten first, into a
+    // staged LAZ next to the scratch files that a resumed run reuses.
+    let name = out
+        .file_name()
+        .map_or("out".into(), |n| n.to_string_lossy());
+    let input = match legacy::stage(
+        &input,
+        spill.as_deref().unwrap_or(parent),
+        &name,
+        threads.clamp(1, 256),
+    )? {
+        Some(staged) => {
+            *STAGED.lock().unwrap() = Some(staged.clone());
+            staged
+        }
+        None => input,
+    };
     // A compact run can revisit any source block after the first pass.
     let original = fs::metadata(&input)?;
     let reader = las::Reader::from_path(&input)?;
@@ -162,7 +199,7 @@ fn run() -> Result<()> {
         .filter(|s| !s.is_empty());
     let crs = embedded
         .or(wkt.as_deref())
-        .ok_or("missing WKT, supply --wkt with verified CRS")?
+        .ok_or_else(|| missing_wkt(h))?
         .trim();
     if !crs.contains('[') || !crs.ends_with(']') || crs.contains('\0') {
         return Err("invalid WKT".into());
@@ -488,9 +525,62 @@ fn resume_partition(
     );
     Ok(())
 }
+/// Explains a missing CRS, naming the EPSG code of GeoTIFF keys when present.
+fn missing_wkt(h: &las::Header) -> String {
+    let epsg = h
+        .get_geotiff_crs()
+        .ok()
+        .flatten()
+        .and_then(|g| g.get_projected_crs_geo_key_value());
+    match epsg {
+        Some(code) => format!(
+            "missing WKT: the file names EPSG:{code} in GeoTIFF keys; supply --wkt with that CRS (for example the WKT from https://epsg.io/{code}.wkt)"
+        ),
+        None => "missing WKT, supply --wkt with verified CRS".into(),
+    }
+}
+
+/// Staged copy of a legacy input, removed once the conversion succeeds.
+static STAGED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// macOS keeps freed large blocks in a per-process cache. With the
+/// conversion's steady churn of multi-megabyte buffers, that cache held about
+/// 180 MiB of dirty pages at a 512 MiB ceiling: a quarter of the resident
+/// size, none of it live. The cache is read from the environment when the
+/// allocator starts, so a conversion re-executes itself once without it.
+/// The process keeps its ID; output is unchanged. NIVORA_KEEP_MALLOC_CACHE=1
+/// opts out.
+#[cfg(target_os = "macos")]
+fn without_large_malloc_cache() {
+    use std::os::unix::process::CommandExt;
+    let converting = matches!(env::args().nth(1).as_deref(), Some("convert" | "replay"));
+    if !converting
+        || env::var_os("MallocLargeCache").is_some()
+        || env::var_os("NIVORA_KEEP_MALLOC_CACHE").is_some()
+    {
+        return;
+    }
+    if let Ok(exe) = env::current_exe() {
+        // exec only returns on failure; then run with the cache as before.
+        let _ = std::process::Command::new(exe)
+            .args(env::args_os().skip(1))
+            .env("MallocLargeCache", "0")
+            .exec();
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    without_large_malloc_cache();
+    #[cfg(feature = "memtrace")]
+    memtrace::sample(1000);
     let code = match run() {
         Ok(()) => {
+            #[cfg(feature = "memtrace")]
+            memtrace::report();
+            if let Some(path) = STAGED.lock().unwrap().take() {
+                legacy::discard(&path);
+            }
             // Read by tests and benchmarks that check the --ram-mib ceiling.
             let peak = fast::peak_rss();
             let converted = matches!(env::args().nth(1).as_deref(), Some("convert" | "replay"));
