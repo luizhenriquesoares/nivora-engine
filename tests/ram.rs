@@ -39,7 +39,7 @@ fn source(path: &Path, n: u64) {
 }
 
 /// Normalized output bytes and the peak resident size the engine reported.
-fn convert(input: &Path, out: &Path, ram: u32) -> (Vec<u8>, u64) {
+fn convert(input: &Path, out: &Path, ram: u32, extra: &[&str]) -> (Vec<u8>, u64) {
     let run = Command::new(env!("CARGO_BIN_EXE_nivora"))
         .arg("convert")
         .arg(input)
@@ -48,6 +48,7 @@ fn convert(input: &Path, out: &Path, ram: u32) -> (Vec<u8>, u64) {
         .arg("--wkt")
         .arg(input.with_extension("wkt"))
         .args(["--partition", "--ram-mib", &ram.to_string()])
+        .args(extra)
         .output()
         .unwrap();
     let log = String::from_utf8_lossy(&run.stderr);
@@ -70,7 +71,12 @@ fn partition_route_stays_under_ram_ceiling() {
     fs::write(input.with_extension("wkt"), "LOCAL_CS[\"test\"]").unwrap();
     let mut first = None;
     for ram in [512u32, 1024] {
-        let (bytes, peak) = convert(&input, &dir.path().join(format!("{ram}.copc.laz")), ram);
+        let (bytes, peak) = convert(
+            &input,
+            &dir.path().join(format!("{ram}.copc.laz")),
+            ram,
+            &[],
+        );
         // Zero only where the platform cannot report it.
         if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(peak > 0, "peak RSS not reported");
@@ -81,4 +87,23 @@ fn partition_route_stays_under_ram_ceiling() {
             Some(b) => assert!(*b == bytes, "output depends on --ram-mib"),
         }
     }
+}
+
+/// Checkpoints hold every partition and grid. Saving them as often as
+/// allowed must keep the run under the ceiling and change no output byte.
+#[test]
+fn checkpoints_stay_under_ram_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.laz");
+    source(&input, 3_000_000);
+    fs::write(input.with_extension("wkt"), "LOCAL_CS[\"test\"]").unwrap();
+    let (plain, _) = convert(&input, &dir.path().join("plain.copc.laz"), 512, &[]);
+    let (saved, peak) = convert(
+        &input,
+        &dir.path().join("saved.copc.laz"),
+        512,
+        &["--resume", "--checkpoint-secs", "0"],
+    );
+    assert!(peak <= 512, "peak {peak} MiB above --ram-mib 512");
+    assert!(plain == saved, "checkpoints changed the output");
 }
