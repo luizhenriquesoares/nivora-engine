@@ -487,13 +487,18 @@ fn write_jobs(
         .collect::<std::io::Result<_>>()
         .map_err(|e| e.to_string())?;
     let mut store = store.lock().unwrap();
-    jobs.iter()
+    let written = jobs
+        .iter()
         .zip(encoded)
         .map(|(job, bytes)| {
             store.append(job.file, &bytes).map_err(|e| e.to_string())?;
             Ok((job.slot, bytes.len() as u64))
         })
-        .collect()
+        .collect::<std::result::Result<Vec<_>, String>>()?;
+    // The appends of one batch leave as a few large writes. Readers open
+    // the segments themselves, so nothing stays in the write buffer.
+    store.flush().map_err(|e| e.to_string())?;
+    Ok(written)
 }
 
 // Load one partition as packed blocks of exactly BLOCK records.
@@ -1449,10 +1454,11 @@ impl Router {
     pub(super) fn finish(&self) {
         let inner = self.slots.iter().filter(|s| s.inner.is_some()).count();
         eprintln!(
-            "scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
+            "scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} scratch_read_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
             self.store.lock().unwrap().disk().1,
             self.peak,
             self.written,
+            super::store::fetched(),
             self.slots.len(),
             inner,
             self.grid_peak,
