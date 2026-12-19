@@ -1170,6 +1170,17 @@ impl Router {
         }
         Ok(())
     }
+    /// Occupancy grids only choose which points stay in inner nodes while
+    /// routing. Once every point is routed, the second pass never reads
+    /// them: drop them, so they neither hold memory nor fill every state.
+    fn drop_grids(&mut self) {
+        for s in &mut self.slots {
+            if let Some(inner) = &mut s.inner {
+                inner.grid = None;
+            }
+        }
+        self.grids = 0;
+    }
     fn flush_all(&mut self) -> Result<()> {
         for i in 0..self.slots.len() {
             self.retire(i);
@@ -1681,8 +1692,10 @@ pub(super) fn run<W: Durable>(
             }
             Ok(())
         })?;
-        // Free the whole buffer pool before the second pass needs its memory.
+        // Free the whole buffer pool and the routing grids before the second
+        // pass needs their memory.
         router.flush_all()?;
+        router.drop_grids();
         if router.cfg.state.is_some() {
             em.entries.sync()?;
             let empty = em.entries.digest();
