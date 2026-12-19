@@ -30,6 +30,7 @@ output on every run.
 
 | | |
 |---|---|
+| **Real 80 GB** | 5.66 billion real ICGC points, 80.23 GB LAZ, into one COPC in 1 h 40 min with 640 MiB peak RSS, on a USB hard disk |
 | **Scale** | 21.7 billion points, 86 GB LAZ, into one 97 GB COPC |
 | **Speed** | 2.36 billion points in 4 min 30 s on a MacBook Air M4 |
 | **Memory** | 856 MiB peak RSS for that run with `--ram-mib 1024` |
@@ -176,7 +177,29 @@ after normalizing the LAS producer field.
 
 [Design, measurements and limitations](benchmark/v08/README.md)
 
-### First 80 GB conversion
+### 80 GB of real data · ICGC Barcelona
+
+276 adjacent LiDAR Territorial tiles of Barcelona, merged into one 80.23 GB
+LAZ with 5,662,799,586 points (PF8, RGB and NIR), converted with
+`nivora bench` and `--ram-mib 1024` on a MacBook Air M4 (16 GiB RAM, ten
+threads). Input, scratch and output were all on one USB hard disk.
+
+| | |
+|---|---:|
+| Conversion time | **1 h 40 min** (6,003 s) |
+| Read / index / encode | 25 / 65 / 10 min |
+| Throughput | 0.94 million points/s |
+| Peak RSS | **640 MiB** |
+| Peak scratch | 91.1 GB |
+| Output | 85.7 GB COPC, 154,769 nodes |
+| Validation | every point counted in the COPC |
+
+This is the first 80 GB conversion inside the 1 GiB budget. It is a single
+run, without the kill-and-resume step, on a build with dropped grids but
+without the NEON codec. The time is bound by the hard disk; the same machine
+converts 8.7 million points/s from its internal SSD.
+
+### First 80 GB conversion · synthetic
 
 A synthetic mosaic of 515 Anoeta copies (86 GB LAZ, 21.7 billion points)
 became a 97 GB COPC with 800,552 nodes in **6 h 50 min**, writing scratch to
@@ -212,10 +235,12 @@ damaged checkpoint is detected by its checksum and the conversion restarts.
   waveform records.
 - No reprojection: the engine carries WKT and supported Extra Bytes, not
   arbitrary metadata.
-- `--ram-mib` is a planning budget, not an enforced ceiling. The 80 GB
-  baseline run exceeded it (1,863 MiB against 1,024).
-- The 80 GB result above is a synthetic mosaic on a hard disk. An 80 GB real
-  survey and an 80 GB run on an internal SSD are not yet measured.
+- `--ram-mib` is a planning budget, not an enforced ceiling. The synthetic
+  80 GB baseline run exceeded it (1,863 MiB against 1,024); the real 80 GB
+  run on the current build stayed at 640 MiB.
+- Both 80 GB results ran on a USB hard disk. An 80 GB run on an SSD, a kill
+  and resume at that size, and untwine or PDAL on the same input are not yet
+  measured.
 - Do not mix checkpoints across minor versions (v0.7 with v0.8).
 
 ## Documentation
