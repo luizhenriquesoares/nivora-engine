@@ -1,6 +1,21 @@
+/// Heap and RSS checkpoint, printed only with `--features memtrace`.
+macro_rules! trace {
+    ($label:expr) => {
+        #[cfg(feature = "memtrace")]
+        crate::memtrace::mark($label);
+    };
+}
+mod bench;
 mod checkpoint;
 mod fast;
 mod layered;
+mod legacy;
+#[cfg(feature = "memtrace")]
+mod memtrace;
+#[cfg(feature = "memtrace")]
+#[global_allocator]
+static ALLOC: memtrace::Trace = memtrace::Trace;
+mod mosaic;
 mod replay;
 mod reuse;
 use std::{
@@ -11,7 +26,7 @@ use std::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--partition | --compact | --disk] [--ram-mib 1024] [--checkpoint-secs 15] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]";
+const HELP: &str = "nivora convert INPUT.laz --output OUT.copc.laz [--wkt FILE] [--spill-dir DIR] [--node-size 100000] [--packed-mib 1024] [--threads N] [--partition | --compact | --disk] [--ram-mib 1024] [--checkpoint-secs 15] [--resume | --reuse | --plan]\nnivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition]\nnivora bench [INPUT.laz] [--size-gb N] [--ram-mib 1024] [--work DIR] [--wkt FILE] [--no-kill] [--no-untwine] [--yes]";
 
 fn check(path: &Path, n: u64) -> Result<()> {
     let mut f = fs::File::open(path)?;
@@ -41,7 +56,22 @@ fn run() -> Result<()> {
     let mut disk_only = false;
     let mut partition = false;
     let mut interval = 15u64;
-    let mut args = env::args().skip(1);
+    // A copy named nivora-bench always runs the benchmark, so it works from
+    // a double click and takes the bench options directly.
+    let all: Vec<String> = env::args().skip(1).collect();
+    let named_bench = env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().contains("bench")))
+        .unwrap_or(false);
+    if all.first().map(String::as_str) == Some("bench") {
+        return bench::run(&all[1..]);
+    }
+    // The benchmark starts its conversions through this same executable.
+    let subcommand = matches!(all.first().map(String::as_str), Some("convert" | "replay"));
+    if named_bench && !subcommand {
+        return bench::run(&all);
+    }
+    let mut args = all.into_iter();
     let action = args.next();
     let replay = action.as_deref() == Some("replay");
     match action.as_deref() {
@@ -120,6 +150,30 @@ fn run() -> Result<()> {
         .filter(|x| !x.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let start = Instant::now();
+    // Fail on a missing CRS before any legacy rewrite spends time on the input.
+    if wkt.is_none() {
+        let r = las::Reader::from_path(&input)?;
+        if r.header().get_wkt_crs_bytes().is_none() {
+            return Err(missing_wkt(r.header()).into());
+        }
+    }
+    // COPC needs point formats 6-8: legacy clouds are rewritten first, into a
+    // staged LAZ next to the scratch files that a resumed run reuses.
+    let name = out
+        .file_name()
+        .map_or("out".into(), |n| n.to_string_lossy());
+    let input = match legacy::stage(
+        &input,
+        spill.as_deref().unwrap_or(parent),
+        &name,
+        threads.clamp(1, 256),
+    )? {
+        Some(staged) => {
+            *STAGED.lock().unwrap() = Some(staged.clone());
+            staged
+        }
+        None => input,
+    };
     // A compact run can revisit any source block after the first pass.
     let original = fs::metadata(&input)?;
     let reader = las::Reader::from_path(&input)?;
@@ -145,7 +199,7 @@ fn run() -> Result<()> {
         .filter(|s| !s.is_empty());
     let crs = embedded
         .or(wkt.as_deref())
-        .ok_or("missing WKT, supply --wkt with verified CRS")?
+        .ok_or_else(|| missing_wkt(h))?
         .trim();
     if !crs.contains('[') || !crs.ends_with(']') || crs.contains('\0') {
         return Err("invalid WKT".into());
@@ -162,7 +216,9 @@ fn run() -> Result<()> {
         }
         let block_mib = (fmt.len() as u64 * 100000).div_ceil(1048576);
         let node_mib = (fmt.len() as u64 * size as u64).div_ceil(1048576);
-        let per_lane = 16 + block_mib + node_mib;
+        // Measured on the partition route: about 22 MiB of resident memory per
+        // decoding thread (batches in flight, routing keys, compression).
+        let per_lane = 16 + 2 * (block_mib + node_mib);
         threads = threads.min(((mib - 320) / per_lane).max(1) as usize);
         budget = budget.min((mib - 128).saturating_mul(4) / 5);
         // Inputs above the packed budget take the single-pass partition route.
@@ -215,6 +271,7 @@ fn run() -> Result<()> {
         pool,
         part,
         interval: std::time::Duration::from_secs(interval),
+        ram: ram.map(|mib| mib as usize * 1024 * 1024),
     };
     if plan {
         println!(
@@ -334,7 +391,7 @@ fn run() -> Result<()> {
     if let Some(job) = job.as_ref() {
         let receipt = job.prepare(&temp, parent)?;
         if let Some(c) = &cache {
-            fs::File::open(&temp)?.sync_all()?;
+            fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
             let mut pending = tempfile::Builder::new()
                 .prefix(".nivora-tmp-")
                 .tempfile_in(&c.dir)?;
@@ -452,13 +509,13 @@ fn resume_partition(
             )),
         )?;
         check(&partial, n)?;
-        fast::fsync(&fs::File::open(&partial)?)?;
+        fast::fsync(&fs::OpenOptions::new().write(true).open(&partial)?)?;
         let marker = fs::File::create(&done)?;
         fast::fsync(&marker)?;
     }
     let bytes = fs::metadata(&partial)?.len();
     fs::rename(&partial, out)?;
-    fast::fsync(&fs::File::open(parent)?)?;
+    fast::sync_dir(parent)?;
     clean(&cache)?;
     drop(lock);
     let _ = fs::remove_file(&lock_path);
@@ -468,12 +525,82 @@ fn resume_partition(
     );
     Ok(())
 }
+/// Explains a missing CRS, naming the EPSG code of GeoTIFF keys when present.
+fn missing_wkt(h: &las::Header) -> String {
+    let epsg = h
+        .get_geotiff_crs()
+        .ok()
+        .flatten()
+        .and_then(|g| g.get_projected_crs_geo_key_value());
+    match epsg {
+        Some(code) => format!(
+            "missing WKT: the file names EPSG:{code} in GeoTIFF keys; supply --wkt with that CRS (for example the WKT from https://epsg.io/{code}.wkt)"
+        ),
+        None => "missing WKT, supply --wkt with verified CRS".into(),
+    }
+}
+
+/// Staged copy of a legacy input, removed once the conversion succeeds.
+static STAGED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// macOS keeps freed large blocks in a per-process cache. With the
+/// conversion's steady churn of multi-megabyte buffers, that cache held about
+/// 180 MiB of dirty pages at a 512 MiB ceiling: a quarter of the resident
+/// size, none of it live. The cache is read from the environment when the
+/// allocator starts, so a conversion re-executes itself once without it.
+/// The process keeps its ID; output is unchanged. NIVORA_KEEP_MALLOC_CACHE=1
+/// opts out.
+#[cfg(target_os = "macos")]
+fn without_large_malloc_cache() {
+    use std::os::unix::process::CommandExt;
+    let converting = matches!(env::args().nth(1).as_deref(), Some("convert" | "replay"));
+    if !converting
+        || env::var_os("MallocLargeCache").is_some()
+        || env::var_os("NIVORA_KEEP_MALLOC_CACHE").is_some()
+    {
+        return;
+    }
+    if let Ok(exe) = env::current_exe() {
+        // exec only returns on failure; then run with the cache as before.
+        let _ = std::process::Command::new(exe)
+            .args(env::args_os().skip(1))
+            .env("MallocLargeCache", "0")
+            .exec();
+    }
+}
+
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    #[cfg(target_os = "macos")]
+    without_large_malloc_cache();
+    #[cfg(feature = "memtrace")]
+    memtrace::sample(1000);
+    let code = match run() {
+        Ok(()) => {
+            #[cfg(feature = "memtrace")]
+            memtrace::report();
+            if let Some(path) = STAGED.lock().unwrap().take() {
+                legacy::discard(&path);
+            }
+            // Read by tests and benchmarks that check the --ram-mib ceiling.
+            let peak = fast::peak_rss();
+            let converted = matches!(env::args().nth(1).as_deref(), Some("convert" | "replay"));
+            if peak > 0 && converted {
+                eprintln!("peak_rss_mib={}", peak >> 20);
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("nivora: {e}");
             ExitCode::FAILURE
         }
+    };
+    // Keep a double-clicked console window open until the user has read it.
+    if cfg!(windows)
+        && env::args().len() == 1
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        eprint!("Press Enter to close. ");
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
+    code
 }

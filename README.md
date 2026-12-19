@@ -16,6 +16,16 @@ The memory hint guides route selection, buffer sizes and worker count. It is a b
 
 [Route selection, storage and recovery](docs/guide.md) · [Performance report](benchmark/perf061/Report.md)
 
+## Benchmark on your own machine
+
+`nivora bench tile.laz --size-gb 80 --ram-mib 1024` replicates a LAZ tile
+into a large input, converts it under the memory ceiling, kills and resumes
+the conversion, validates the COPC and writes `report.html`. A copy of the
+program named `nivora-bench` (or `nivora-bench.exe`) does the same on a
+double click. Prebuilt Windows, macOS and Linux archives come from the
+[build workflow](.github/workflows/release.yml). [Guide](docs/bench.md) ·
+[Memory-first comparison with untwine and PDAL](benchmark/ram/README.md)
+
 ## Partitioned conversion · v0.8.0
 
 Large inputs now take a new route: the source is decoded once, points are
