@@ -248,6 +248,58 @@ impl Cloud {
         Ok(bytes)
     }
 }
+/// Octree cube for the given bounds.
+///
+/// Every node boundary down to level `k` falls half a coordinate quantum away
+/// from any point a LAS file can store, so no point sits on a boundary and
+/// every reader that recomputes node bounds in floating point agrees on which
+/// node holds it. The side is a multiple of `quantum * 2^k`, where `k` is the
+/// deepest level that grows the side by at most 1 %. Inputs whose scales are
+/// not integer multiples of each other keep the plain bounding cube.
+pub(crate) fn cube(
+    min: [f64; 3],
+    max: [f64; 3],
+    scale: [f64; 3],
+    offset: [f64; 3],
+) -> ([f64; 3], f64) {
+    let extent = (0..3).map(|k| max[k] - min[k]).fold(0.001, f64::max);
+    let plain = || {
+        let low = std::array::from_fn(|k| (min[k] + max[k]) / 2. - extent / 2.);
+        (low, extent)
+    };
+    let q = scale.iter().copied().fold(0., f64::max);
+    let aligned = scale.iter().all(|&s| {
+        let r = q / s;
+        s > 0. && (r - r.round()).abs() < 1e-9
+    });
+    if !aligned || !extent.is_finite() || !q.is_finite() {
+        return plain();
+    }
+    // One extra quantum keeps the shifted bounds inside the cube.
+    let need = extent + 4. * q;
+    let mut k = 0;
+    while k < 30 && q * (1u64 << (k + 1)) as f64 <= need * 0.01 {
+        k += 1;
+    }
+    let step = q * (1u64 << k) as f64;
+    let side = (need / step).ceil() * step;
+    let low = std::array::from_fn(|i| {
+        let s = scale[i];
+        // Lattice point (in this axis' units) at or below the centred corner,
+        // then half a quantum lower: no stored coordinate lands on it.
+        let corner = (min[i] + max[i]) / 2. - side / 2.;
+        let units = ((corner - offset[i]) / s)
+            .floor()
+            .min((min[i] - offset[i]) / s - 1.)
+            .floor();
+        offset[i] + units * s - s / 2.
+    });
+    if (0..3).any(|i| low[i] > min[i] || low[i] + side < max[i]) {
+        return plain();
+    }
+    (low, side)
+}
+
 fn vlr(w: &mut impl Write, user: &str, id: u16, payload: &[u8], extended: bool) -> Result<()> {
     let mut head = [0u8; 60];
     head[2..2 + user.len()].copy_from_slice(user.as_bytes());
@@ -402,21 +454,23 @@ pub fn convert(
     head.x_offset += shift;
     head.min_x += shift;
     head.max_x += shift;
-    let center = (
-        (head.min_x + head.max_x) / 2.,
-        (head.min_y + head.max_y) / 2.,
-        (head.min_z + head.max_z) / 2.,
+    let (low, side) = cube(
+        [head.min_x, head.min_y, head.min_z],
+        [head.max_x, head.max_y, head.max_z],
+        [
+            head.x_scale_factor,
+            head.y_scale_factor,
+            head.z_scale_factor,
+        ],
+        [head.x_offset, head.y_offset, head.z_offset],
     );
-    let side = (head.max_x - head.min_x)
-        .max(head.max_y - head.min_y)
-        .max(head.max_z - head.min_z)
-        .max(0.001);
     let half = side / 2.;
+    let center = (low[0] + half, low[1] + half, low[2] + half);
     let mut cloud = Cloud {
         pool: Pool::default(),
         blocks: Vec::new(),
         width,
-        low: [center.0 - half, center.1 - half, center.2 - half],
+        low,
         scale: [
             head.x_scale_factor,
             head.y_scale_factor,
@@ -608,6 +662,20 @@ pub fn fsync(f: &File) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         f.sync_data()
+    }
+}
+
+/// Make a rename inside `dir` durable. Unix syncs the directory entry;
+/// Windows cannot open a directory as a file and commits renames itself.
+pub fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fsync(&File::open(dir)?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
     }
 }
 
@@ -850,12 +918,108 @@ pub fn peak_rss() -> u64 {
             rss * 1024
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win::memory().map_or(0, |m| m.peak_working_set_size as u64)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }
 }
-fn release_unused() {
+#[cfg(windows)]
+pub(crate) mod win {
+    /// PROCESS_MEMORY_COUNTERS from psapi.h.
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Counters {
+        pub cb: u32,
+        pub page_fault_count: u32,
+        pub peak_working_set_size: usize,
+        pub working_set_size: usize,
+        pub quota_peak_paged_pool_usage: usize,
+        pub quota_paged_pool_usage: usize,
+        pub quota_peak_non_paged_pool_usage: usize,
+        pub quota_non_paged_pool_usage: usize,
+        pub pagefile_usage: usize,
+        pub peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    /// Memory counters of a process handle (this process when None).
+    pub fn memory_of(handle: Option<isize>) -> Option<Counters> {
+        let mut c = Counters {
+            cb: std::mem::size_of::<Counters>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the pseudo-handle or caller's handle is valid; c has the declared size.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(handle.unwrap_or_else(|| GetCurrentProcess()), &mut c, c.cb)
+        };
+        (ok != 0).then_some(c)
+    }
+    pub fn memory() -> Option<Counters> {
+        memory_of(None)
+    }
+}
+// Resident set size of this process now, in bytes. Zero if unknown.
+pub fn current_rss() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // mach_task_basic_info: virtual_size, resident_size, resident_size_max,
+        // user_time, system_time (two u32 each), policy, suspend_count.
+        #[repr(C)]
+        struct Info {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            times: [u32; 4],
+            policy: i32,
+            suspend_count: i32,
+        }
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(task: u32, flavor: i32, info: *mut Info, count: *mut u32) -> i32;
+        }
+        const MACH_TASK_BASIC_INFO: i32 = 20;
+        let mut info = std::mem::MaybeUninit::<Info>::zeroed();
+        let mut count = (std::mem::size_of::<Info>() / 4) as u32;
+        // SAFETY: the buffer matches mach_task_basic_info and count is in u32 units.
+        let ok = unsafe {
+            task_info(
+                mach_task_self_,
+                MACH_TASK_BASIC_INFO,
+                info.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if ok != 0 {
+            return 0;
+        }
+        // SAFETY: task_info succeeded and filled the structure.
+        unsafe { info.assume_init() }.resident_size
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Second field of statm: resident pages.
+        std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map_or(0, |pages| pages * 4096)
+    }
+    #[cfg(windows)]
+    {
+        win::memory().map_or(0, |m| m.working_set_size as u64)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        0
+    }
+}
+pub(crate) fn release_unused() {
     #[cfg(target_os = "macos")]
     {
         // Return free pages held by the macOS allocator between disjoint phases.
@@ -999,4 +1163,28 @@ fn large_table_roundtrip() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn cube_boundaries_avoid_the_coordinate_lattice() {
+    let (scale, offset) = ([0.001, 0.001, 0.01], [583500.0, 4794500.91, 0.0]);
+    let (min, max) = (
+        [583065.146, 4794841.085, -4.03],
+        [584210.098, 4794922.376, 11.53],
+    );
+    let (low, side) = cube(min, max, scale, offset);
+    let extent = 584210.098 - 583065.146;
+    assert!(side >= extent && side <= extent * 1.011, "side {side}");
+    for k in 0..3 {
+        assert!(low[k] <= min[k] && low[k] + side >= max[k]);
+        // Every boundary to level 10 is half a quantum off the lattice.
+        for level in 0..=10u32 {
+            let size = side / (1u64 << level) as f64;
+            for i in [0u64, 1, (1 << level) / 2, (1 << level) - 1] {
+                let edge = (low[k] + i as f64 * size - offset[k]) / scale[k];
+                let frac = edge - edge.floor();
+                assert!((frac - 0.5).abs() < 1e-3, "axis {k} level {level}: {frac}");
+            }
+        }
+    }
 }
