@@ -182,6 +182,9 @@ pub(super) struct Router {
     replay_time: Duration,
     grids: usize,
     grid_peak: usize,
+    /// Time the last checkpoint took. Checkpoints wait at least ten times
+    /// that, so they never take more than a tenth of the run.
+    save_cost: Duration,
 }
 
 fn spread(v: u64) -> u64 {
@@ -235,12 +238,15 @@ fn encode_block(raw: &[u8], w: usize) -> std::io::Result<Vec<u8>> {
             *dst = p[12 + j];
         }
     }
-    let body = zstd::bulk::compress(&t, 1)?;
-    let mut out = Vec::with_capacity(16 + body.len());
-    out.extend_from_slice(&(n as u32).to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&hash(&body).to_le_bytes());
-    out.extend_from_slice(&body);
+    // Compress straight behind the 16-byte header: no second copy of the body.
+    let mut out = vec![0u8; 16 + zstd::zstd_safe::compress_bound(t.len())];
+    let len = zstd::bulk::compress_to_buffer(&t, &mut out[16..], 1)?;
+    drop(t);
+    out.truncate(16 + len);
+    let sum = hash(&out[16..]);
+    out[..4].copy_from_slice(&(n as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    out[8..16].copy_from_slice(&sum.to_le_bytes());
     Ok(out)
 }
 fn decode_block(body: &[u8], n: usize, w: usize) -> std::io::Result<Vec<u8>> {
@@ -305,6 +311,65 @@ impl Blocks {
 }
 
 // Blocks of one partition, in arrival order, waiting to be compressed and appended.
+/// Buffered file writer that hashes what goes through it, after a prefix.
+/// `finish` appends the SHA-256 of prefix and content, unhashed, and returns
+/// the file. Mirrors the `Vec` calls the state writer uses.
+struct Hashed {
+    w: BufWriter<File>,
+    hash: Sha256,
+    error: Option<std::io::Error>,
+}
+impl Hashed {
+    fn new(f: File, prefix: &[u8]) -> Self {
+        Self {
+            w: BufWriter::with_capacity(1 << 20, f),
+            hash: Sha256::new().chain_update(prefix),
+            error: None,
+        }
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if self.error.is_none() {
+            self.hash.update(bytes);
+            if let Err(e) = self.w.write_all(bytes) {
+                self.error = Some(e);
+            }
+        }
+    }
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+    fn finish(mut self) -> std::io::Result<File> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        let sum = self.hash.finalize_reset();
+        self.w.write_all(&sum)?;
+        self.w.into_inner().map_err(|e| e.into_error())
+    }
+}
+
+#[test]
+fn hashed_writer_matches_a_buffered_state() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let mut h = Hashed::new(File::create(&path)?, b"signature");
+    let mut v = Vec::new();
+    for i in 0..300_000u32 {
+        h.extend_from_slice(&i.to_le_bytes());
+        h.push(i as u8);
+        v.extend_from_slice(&i.to_le_bytes());
+        v.push(i as u8);
+    }
+    drop(h.finish()?);
+    let sum = Sha256::new()
+        .chain_update(b"signature")
+        .chain_update(&v)
+        .finalize();
+    v.extend_from_slice(&sum);
+    assert_eq!(std::fs::read(&path)?, v);
+    Ok(())
+}
+
 struct Job {
     slot: usize,
     path: PathBuf,
@@ -472,6 +537,7 @@ impl Router {
             replay_time: Duration::ZERO,
             grids: 0,
             grid_peak: 0,
+            save_cost: Duration::ZERO,
         };
         let resume = r.restore()?;
         if resume.is_none() {
@@ -1025,14 +1091,18 @@ impl Router {
         let Some(path) = self.cfg.state.clone() else {
             return Ok(());
         };
+        let started = Instant::now();
         for file in std::mem::take(&mut self.dirty) {
-            match File::open(self.path(file)) {
+            match OpenOptions::new().write(true).open(self.path(file)) {
                 Ok(f) => fsync(&f)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
             }
         }
-        let mut b = Vec::new();
+        // The state streams to disk through the hash: it holds every grid, and
+        // on large clouds a buffer of it would take hundreds of MiB.
+        let tmp = path.with_extension("tmp");
+        let mut b = Hashed::new(File::create(&tmp)?, &self.cfg.signature);
         b.extend_from_slice(MAGIC);
         b.push(phase);
         b.extend_from_slice(&(next_block as u64).to_le_bytes());
@@ -1079,19 +1149,12 @@ impl Router {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b.extend_from_slice(entries);
-        let sum = Sha256::new()
-            .chain_update(self.cfg.signature)
-            .chain_update(&b)
-            .finalize();
-        b.extend_from_slice(&sum);
-        let tmp = path.with_extension("tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(&b)?;
+        let f = b.finish()?;
         fsync(&f)?;
         drop(f);
         std::fs::rename(&tmp, &path)?;
         if let Some(dir) = path.parent() {
-            fsync(&File::open(dir)?)?;
+            sync_dir(dir)?;
         }
         // Only now is it safe to drop files the previous state still referenced.
         for file in std::mem::take(&mut self.garbage) {
@@ -1100,7 +1163,11 @@ impl Router {
                 _ => (),
             }
         }
+        self.save_cost = started.elapsed();
         Ok(())
+    }
+    fn checkpoint_due(&self, since: Instant, interval: Duration) -> bool {
+        self.cfg.state.is_some() && since.elapsed() >= interval.max(self.save_cost * 10)
     }
     fn restore(&mut self) -> Result<Option<Resume>> {
         let Some(path) = &self.cfg.state else {
@@ -1381,6 +1448,7 @@ pub(super) fn run<W: Durable>(
                 "sampled_points={sampled} sample_ms={}",
                 now.elapsed().as_millis()
             );
+            trace!("sampled");
         }
         // One block per worker in each batch.
         let stride = stride.min(rayon::current_num_threads()).max(1);
@@ -1468,7 +1536,7 @@ pub(super) fn run<W: Durable>(
                 router.govern()?;
                 *split_time += now.elapsed();
                 first = (first + stride).min(blocks);
-                if router.cfg.state.is_some() && last.elapsed() >= interval && first < blocks {
+                if router.checkpoint_due(last, interval) && first < blocks {
                     router.flush_all()?;
                     router.save(1, first, *times, counts, None)?;
                     eprintln!("checkpoint blocks={}/{}", first.min(blocks), blocks);
@@ -1484,7 +1552,9 @@ pub(super) fn run<W: Durable>(
             eprintln!("checkpoint partitions sealed");
         }
         router.plan = Vec::new();
+        trace!("first pass end");
         release_unused();
+        trace!("after release");
         eprintln!(
             "first_pass_ms={} first_pass_peak_rss_mib={}",
             pass.elapsed().as_millis(),
@@ -1599,7 +1669,7 @@ pub(super) fn run<W: Durable>(
             if large {
                 release_unused();
             }
-            if router.cfg.state.is_some() && last.elapsed() >= interval && g.end < units.len() {
+            if router.checkpoint_due(last, interval) && g.end < units.len() {
                 em.sync()?;
                 router.save(
                     2,
