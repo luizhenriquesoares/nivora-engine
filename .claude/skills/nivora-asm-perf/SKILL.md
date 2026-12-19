@@ -1,120 +1,135 @@
 ---
 name: nivora-asm-perf
-description: Otimização de baixo nível da Nivora Engine (Rust LAZ→COPC) no nível do processador — layout de memória e cache, SIMD (NEON/SSE/AVX2) com detecção em tempo de execução, leitura do assembly gerado, intrínsecos e, só em último caso, asm inline. Use ao acelerar laços quentes (codec dos temporários, Morton/octree, deduplicação, decodificação LAZ), reduzir RAM por estrutura ou investigar por que um trecho não vetoriza. Exige saída COPC idêntica byte a byte e medição antes/depois.
+description: Processor-level optimization of the Nivora Engine (Rust LAZ→COPC): memory and cache layout, SIMD (NEON/SSE/AVX2) with runtime detection, reading the generated assembly, intrinsics and, only as a last resort, inline asm. Use it to speed up hot loops (scratch codec, Morton/octree, deduplication, LAZ decoding), cut RAM per structure, or find out why a loop does not vectorize. Requires byte-identical COPC output and before/after measurements.
 ---
 
-# Otimização no nível do processador — Nivora Engine
+# Processor-level optimization: Nivora Engine
 
-Objetivo: tirar desempenho e memória do hardware sem mudar um byte da saída.
-A ordem importa: **medir → classificar o gargalo → mudar uma coisa → provar
-que a saída é igual → medir de novo.**
+Goal: get more speed and less memory out of the hardware without changing a
+single byte of output. The order matters: **measure → classify the
+bottleneck → change one thing → prove the output is identical → measure
+again.**
 
-## 1. Classifique o gargalo antes de tocar em código
+## 1. Classify the bottleneck before touching code
 
-Rode uma conversão representativa e compare:
+Run a representative conversion and compare:
 
 ```bash
 /usr/bin/time -l target/release/nivora convert IN.laz -o OUT.copc.laz --wkt X.wkt --partition --ram-mib 1024 --spill-dir DIR
 ```
 
-- **Disco**: tempo de parede ≫ tempo de CPU (`user+sys`), carga baixa no
-  `uptime`, bytes/s bem abaixo do disco. Otimizar CPU aqui não adianta;
-  ataque padrão de E/S (gravações sequenciais, menos fsync, menos bytes).
-- **CPU**: `user+sys ≈ parede × núcleos`. Vá para o perfil (seção 2).
-- **Memória**: `peak_rss_mib`, `--features memtrace` (heap vivo, reservado
-  pelo malloc, histograma de alocações grandes) e `vmmap --summary $PID`.
-  Diferença grande entre heap vivo e RSS = cache do alocador/fragmentação,
-  não estrutura de dados.
+- **Disk**: wall time ≫ CPU time (`user+sys`), low load in `uptime`,
+  bytes/s well below what the drive can do. Optimizing CPU does not help
+  here; attack the I/O pattern instead (sequential writes, fewer fsyncs,
+  fewer bytes).
+- **CPU**: `user+sys ≈ wall × cores`. Go to profiling (section 2).
+- **Memory**: `peak_rss_mib`, `--features memtrace` (live heap, bytes
+  reserved by malloc, histogram of large allocations) and
+  `vmmap --summary $PID`. A large gap between live heap and RSS means
+  allocator caching or fragmentation, not data structures.
 
-Registre os números de partida (3 rodadas, mediana) antes de mudar algo.
+Record the starting numbers (3 runs, median) before changing anything. On a
+fanless laptop, alternate old and new builds with pauses between runs:
+thermal throttling drifts back-to-back timings.
 
-## 2. Ache o laço quente
+## 2. Find the hot loop
 
-- macOS: `samply record target/release/nivora convert …` (perfil com pilhas;
-  instale com `cargo install samply` se faltar). Linux: `perf record -g`.
-- Compile o perfil com símbolos: `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release`.
-- Candidatos conhecidos na Engine:
-  - `fast/spill.rs`: `encode_block` / `decode_block` (planos de bytes,
-    zigzag, deltas de GPS e cor), `Router::walk`, `Seen::insert`, `Grid`.
-  - `fast.rs`: `spread`/`morton`, `Cloud::split`, cálculo de códigos.
-  - decodificação LAZ (crate `laz`, vendorizada em `vendor/laz`).
+- macOS: `samply record target/release/nivora convert …` (stack profile;
+  `cargo install samply` if missing), or `sample PID 15` for a quick look.
+  Linux: `perf record -g`.
+- Build with symbols for the profile:
+  `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release`.
+- Known candidates in the Engine:
+  - `fast/spill.rs`: `encode_block` / `decode_block` (per-record zigzag and
+    GPS/colour deltas plus the byte transpose in `shuffle`, already NEON on
+    aarch64), `Router::walk`, `Seen::insert`, `Grid`.
+  - `fast.rs`: `Cloud::split`, code computation. `spread`/`morton` only run
+    on the density sample, so they rarely matter.
+  - LAZ decoding and encoding (crate `laz`, vendored in `vendor/laz`): about
+    80% of CPU on an SSD, sequential per stream.
 
-## 3. Leia o assembly gerado
+## 3. Read the generated assembly
 
 ```bash
-cargo install cargo-show-asm   # uma vez
+cargo install cargo-show-asm   # once
 cargo asm --release --bin nivora "nivora::fast::spill::encode_block" --rust
 ```
 
-Procure: verificações de limite dentro do laço (`panic_bounds_check`),
-laços que não vetorizaram (instruções escalares onde deveria haver
-`ld1`/`uzp`/`tbl` no ARM ou `vpshufb`/`vpmovzx` no x86), divisões, chamadas
-a `memcpy` pequenas, `realloc` em laço.
+Look for: bounds checks inside the loop (`panic_bounds_check`), loops that
+did not vectorize (scalar instructions where you expect `ld1`/`uzp`/`tbl`
+on ARM or `vpshufb`/`vpmovzx` on x86), divisions, small `memcpy` calls,
+`realloc` inside a loop.
 
-Correções típicas, nesta ordem de preferência:
-1. Reescrever para o LLVM vetorizar sozinho: `chunks_exact`, iteradores com
-   `zip`, fatias pré-cortadas no tamanho exato, acumuladores locais,
-   sem dependência entre iterações.
-2. Layout de dados: estrutura de arrays (SoA) em vez de array de estruturas,
-   campos quentes juntos numa linha de cache (64 B; no Apple M, 128 B),
-   `#[repr(C)]`/alinhamento quando ajudar, tipos menores (u32 em vez de
-   usize/u64) em estruturas que existem aos milhões (`Slot`, extents).
-3. Intrínsecos via `std::arch` (seção 4).
-4. `core::arch::asm!` só se intrínsecos não expressarem a instrução, com
-   comentário `// SAFETY:` e teste diferencial.
+Typical fixes, in order of preference:
+1. Rewrite so LLVM vectorizes on its own: `chunks_exact`, `zip` iterators,
+   slices pre-cut to the exact length, local accumulators, no dependency
+   between iterations.
+2. Data layout: structure of arrays (SoA) instead of array of structures,
+   hot fields together in one cache line (64 B; 128 B on Apple M),
+   `#[repr(C)]`/alignment when it helps, smaller types (u32 instead of
+   usize/u64) in structures that exist by the million (`Slot`, extents).
+3. Intrinsics through `std::arch` (section 4).
+4. `core::arch::asm!` only if intrinsics cannot express the instruction,
+   with a `// SAFETY:` comment and a differential test.
 
-## 4. SIMD portátil e seguro
+## 4. Portable, safe SIMD
 
-Os binários de release rodam em Windows, Linux e macOS (x86-64 e ARM64):
-**nunca** dependa de `-C target-cpu=native` no binário distribuído.
+Release binaries run on Windows, Linux and macOS (x86-64 and ARM64):
+**never** rely on `-C target-cpu=native` in a distributed binary.
 
-- ARM64 (Apple M, Graviton): NEON é obrigatório no aarch64 — pode usar
-  `core::arch::aarch64` sob `#[cfg(target_arch = "aarch64")]`.
-- x86-64: SSE2 é garantido; AVX2/BMI2 exigem detecção em tempo de execução:
+- ARM64 (Apple M, Graviton): NEON is part of the aarch64 baseline, so
+  `core::arch::aarch64` under `#[cfg(target_arch = "aarch64")]` is fine.
+- x86-64: SSE2 is guaranteed; AVX2/BMI2 need runtime detection:
 
 ```rust
 #[cfg(target_arch = "x86_64")]
 if std::arch::is_x86_feature_detected!("avx2") {
-    // SAFETY: AVX2 verificado acima.
+    // SAFETY: AVX2 checked above.
     return unsafe { encode_planes_avx2(raw, n, w, out) };
 }
 encode_planes_scalar(raw, n, w, out)
 ```
 
-- Mantenha **sempre** a versão escalar como referência e um teste que
-  compare escalar × SIMD em entradas aleatórias de vários tamanhos
-  (incluindo n=0, n=1, não múltiplos de 16/32) e nos extremos (i32::MIN,
-  u16::MAX, NaN em GPS como bits).
-- Morton/`spread`: em x86 com BMI2, `_pdep_u64` substitui as máscaras; no
-  ARM, mantenha as máscaras ou use tabela. Meça — `pdep` é lento em Zen 1/2.
+- **Always** keep the scalar version as the reference, plus a test that
+  compares scalar and SIMD on random inputs of many sizes (including n=0,
+  n=1, lengths that are not multiples of 16/32) and at the extremes
+  (i32::MIN, u16::MAX, NaN GPS times as bit patterns).
+- Check every range before an unsafe load or store with one `assert!` per
+  tile, so the unsafe block stays provably in bounds.
+- Morton/`spread`: on x86 with BMI2, `_pdep_u64` replaces the masks; on ARM,
+  keep the masks or use a table. Measure: `pdep` is slow on Zen 1/2.
 
-## 5. Memória no nível do hardware
+## 5. Memory at the hardware level
 
-- Páginas: Apple M usa páginas de 16 KiB; buffers grandes alinhados a isso
-  devolvem memória ao sistema com menos fragmentação.
-- Reaproveite buffers grandes (pool por tamanho) em vez de alocar e liberar
-  por lote: menos page faults, menos `realloc`, RSS estável.
-- Prefetch (`core::arch::aarch64::_prefetch` / `_mm_prefetch`) só em
-  acessos irregulares comprovados no perfil (ex.: descida da octree).
-- Estruturas que crescem com a nuvem (grades de ocupação, índices de
-  partições, extents) precisam entrar no orçamento do `--ram-mib`.
+- Pages: Apple M uses 16 KiB pages; large buffers aligned to that return
+  memory to the system with less fragmentation.
+- Reuse large buffers (a pool per size) instead of allocating and freeing
+  per batch: fewer page faults, fewer `realloc`s, stable RSS.
+- Prefetch (`core::arch::aarch64::_prefetch` / `_mm_prefetch`) only for
+  irregular accesses the profile proves hot (for example the octree
+  descent).
+- Structures that grow with the cloud (occupancy grids, partition indexes,
+  extents) must count against the `--ram-mib` budget.
 
-## 6. Prova de equivalência (obrigatória)
+## 6. Proof of equivalence (required)
 
-1. `cargo fmt && cargo clippy --release --all-targets` sem avisos novos.
-2. `cargo test --release` passando (inclui `ram.rs`, `partition.rs`,
+1. `cargo fmt && cargo clippy --release --all-targets` with no new warnings.
+2. `cargo test --release` passes (including `ram.rs`, `partition.rs`,
    `legacy.rs`).
-3. Saída byte a byte igual à versão anterior em dados reais: compare o
-   SHA-256 do COPC (zerando o GUID em `[58..90]` se gerado de novo) em pelo
-   menos um tile ICGC (PF8), um USGS (PF1→PF6) e o Anoeta/mosaico.
-4. Medição antes/depois, 3 rodadas, mediana, mesma máquina ociosa — tempo,
-   `peak_rss_mib` e bytes de temporários. Relate os números honestamente,
-   inclusive quando o ganho for pequeno ou nulo.
+3. Byte-identical output against the previous build on real data: compare
+   the COPC SHA-256 (zeroing the GUID at `[58..90]` if it is regenerated) on
+   at least one ICGC tile (PF8), one USGS tile (PF1→PF6) and Anoeta or a
+   mosaic.
+4. If the scratch or checkpoint format is touched, prove old files still
+   read back, or bump the state magic.
+5. Before/after measurement, 3 runs, median, same idle machine: time,
+   `peak_rss_mib` and scratch bytes. Report the numbers honestly, including
+   when the gain is small or zero.
 
-## 7. O que não fazer
+## 7. What not to do
 
-- Não troque correção por velocidade: nada de `unsafe` sem teste
-  diferencial, nada de mudar a ordem dos pontos ou o resultado do octree.
-- Não otimize o que não aparece no perfil.
-- Não publique binários compilados com `target-cpu=native`.
-- Não meça com outra conversão pesada rodando ao lado.
+- Do not trade correctness for speed: no `unsafe` without a differential
+  test, no change to point order or to the octree result.
+- Do not optimize what the profile does not show.
+- Do not ship binaries built with `target-cpu=native`.
+- Do not measure while another heavy conversion is running.
