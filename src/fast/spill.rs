@@ -8,7 +8,7 @@
 //! loads one bounded partition at a time and emits nodes in tree order,
 //! so the result matches the other routes byte for byte.
 use super::entries::Entries;
-use super::store::{Extent, Ranges, Store};
+use super::store::{Dirs, Extent, Ranges, Store};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,10 +21,10 @@ use std::{
 // Above the leaf limit, so a planned split usually replays from memory.
 const FLUSH: usize = 131_072;
 const NONE: u32 = u32::MAX;
-// 05: hierarchy entries in their own append-only log, counted and hashed
-// here. 04: one log of segments instead of a file per partition. A state
+// 06: segments may live on a second, faster drive. 05: hierarchy entries
+// in their own append-only log, counted and hashed here. 04: one log of segments instead of a file per partition. A state
 // of an older format starts over.
-const MAGIC: &[u8; 8] = b"NIVSPL05";
+const MAGIC: &[u8; 8] = b"NIVSPL06";
 /// zstd level of scratch blocks. On real tiles level 3 is 3–4% smaller than
 /// level 1 and no slower, because less data reaches the disk.
 const LEVEL: i32 = 3;
@@ -32,6 +32,9 @@ const LEVEL: i32 = 3;
 pub struct Config {
     /// Directory that holds the partition files.
     pub dir: PathBuf,
+    /// A directory on a faster drive for the first scratch segments, and
+    /// how many bytes it may hold (`--fast-spill-dir`, `--fast-spill-gib`).
+    pub fast: Option<(PathBuf, u64)>,
     /// State file. When set, partitions and progress survive a crash.
     pub state: Option<PathBuf>,
     pub signature: [u8; 32],
@@ -381,9 +384,9 @@ struct Blocks {
     left: u64,
 }
 impl Blocks {
-    fn new(dir: &Path, extents: Vec<Extent>, len: u64) -> Self {
+    fn new(dirs: Dirs, extents: Vec<Extent>, len: u64) -> Self {
         Self {
-            r: Ranges::new(dir, extents),
+            r: Ranges::new(dirs, extents),
             left: len,
         }
     }
@@ -508,7 +511,7 @@ fn write_jobs(
 
 // Load one partition as packed blocks of exactly BLOCK records.
 fn load(
-    dir: &Path,
+    dirs: Dirs,
     extents: Vec<Extent>,
     disk: u64,
     count: u64,
@@ -519,7 +522,7 @@ fn load(
     let mut out = Vec::with_capacity(left.div_ceil(BLOCK));
     let mut cur = Vec::with_capacity(left.min(BLOCK) * w);
     let codec = Codec::of(h);
-    let mut blocks = Blocks::new(dir, extents, disk);
+    let mut blocks = Blocks::new(dirs, extents, disk);
     loop {
         let mut batch = Vec::new();
         while batch.len() < 16 {
@@ -586,11 +589,8 @@ impl Router {
         }
     }
     fn blocks(&self, file: u32, disk: u64) -> Blocks {
-        Blocks::new(
-            &self.cfg.dir,
-            self.store.lock().unwrap().extents(file),
-            disk,
-        )
+        let store = self.store.lock().unwrap();
+        Blocks::new(store.dirs(), store.extents(file), disk)
     }
     // Estimated points inside a node, from the sorted sample of Morton codes.
     fn estimate(&self, key: VoxelKey) -> f64 {
@@ -632,6 +632,7 @@ impl Router {
         points: u64,
     ) -> Result<(Self, Option<Resume>)> {
         let cfg_dir = cfg.dir.clone();
+        let cfg_fast = cfg.fast.clone();
         let mut r = Self {
             cfg,
             width: codec.w,
@@ -649,7 +650,7 @@ impl Router {
             staged: Vec::new(),
             todo: Vec::new(),
             next_file: 0,
-            store: Arc::new(Mutex::new(Store::new(cfg_dir.clone()))),
+            store: Arc::new(Mutex::new(Store::new(cfg_dir.clone(), cfg_fast))),
             live: 0,
             peak: 0,
             written: 0,
@@ -663,12 +664,15 @@ impl Router {
             grid_peak: 0,
             save_cost: Duration::ZERO,
         };
+        r.store.lock().unwrap().ephemeral = r.cfg.state.is_none();
         let resume = r.restore()?;
         if resume.is_none() {
             r.slots.clear();
             r.next_file = 0;
             r.live = 0;
-            *r.store.lock().unwrap() = Store::new(cfg_dir);
+            let mut fresh = Store::new(cfg_dir, r.cfg.fast.clone());
+            fresh.ephemeral = r.cfg.state.is_none();
+            *r.store.lock().unwrap() = fresh;
             r.sweep()?;
             r.slot(VoxelKey::root());
         }
@@ -1399,7 +1403,7 @@ impl Router {
             });
         }
         // Segments are cut back to the state here; later appends vanish.
-        let mut store = Store::new(self.cfg.dir.clone());
+        let mut store = Store::new(self.cfg.dir.clone(), self.cfg.fast.clone());
         store.read_state(&mut |n| take(n).map(<[u8]>::to_vec).map_err(|e| e.to_string()))?;
         for s in &slots {
             let held: u64 = store.extents(s.file).iter().map(|e| e.len).sum();
@@ -1466,10 +1470,16 @@ impl Router {
     }
 
     pub(super) fn finish(&self) {
+        // One lock: a second one inside the same expression would deadlock.
+        let (fast_bytes, disk_peak) = {
+            let store = self.store.lock().unwrap();
+            (store.fast_bytes().1, store.disk().1)
+        };
         let inner = self.slots.iter().filter(|s| s.inner.is_some()).count();
         eprintln!(
-            "scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} scratch_read_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
-            self.store.lock().unwrap().disk().1,
+            "scratch_fast_peak_bytes={} scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} scratch_read_bytes={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
+            fast_bytes,
+            disk_peak,
             self.peak,
             self.written,
             super::store::fetched(),
@@ -1720,7 +1730,7 @@ pub(super) fn run<W: Durable>(
         left.iter().map(|u| u.disk).sum::<u64>()
     );
     let template: &Cloud = cloud;
-    let router_dir = router.cfg.dir.clone();
+    let dirs = router.store.lock().unwrap().dirs();
     // One partition is loaded and indexed while the previous one is encoded.
     // The rendezvous channel keeps at most two partitions in memory.
     type Built = (Cloud, Vec<Node>, Duration);
@@ -1733,7 +1743,7 @@ pub(super) fn run<W: Durable>(
         let c = Cloud {
             pool: Pool::default(),
             blocks: load(
-                &router_dir,
+                dirs.clone(),
                 u.extents.clone(),
                 u.disk,
                 u.count,

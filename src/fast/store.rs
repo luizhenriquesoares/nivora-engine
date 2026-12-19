@@ -13,6 +13,11 @@
 //! reach the file a few megabytes at a time, not one write per partition.
 //! A reader fetches exactly the bytes of its ranges: they lie far apart in
 //! the log, and anything read past the end of one is thrown away.
+//!
+//! Segments may live on two drives. With a fast directory (an internal SSD,
+//! say, while the scratch directory sits on a USB disk), new segments go
+//! there while its quota and its free space allow, and to the scratch
+//! directory otherwise. Every segment keeps the drive it was written to.
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
@@ -27,6 +32,13 @@ const SEGMENT: u64 = 256 << 20;
 const WRITE: usize = 4 << 20;
 /// Most bytes of a range that one read fetches.
 const WINDOW: usize = 1 << 20;
+/// Free space a segment must leave on the fast drive, so scratch never
+/// fills the drive the system runs from.
+const RESERVE: u64 = 4 << 30;
+
+/// The scratch directory and, if any, the fast one: index 0 and 1 of the
+/// tier a segment records.
+pub(super) type Dirs = std::sync::Arc<[PathBuf; 2]>;
 
 /// Bytes every finished reader of this process fetched from segments.
 static FETCHED: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +50,8 @@ pub(super) fn fetched() -> u64 {
 /// A byte range of one segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Extent {
+    /// 1 when the segment is on the fast drive.
+    pub tier: u8,
     pub seg: u32,
     pub off: u64,
     pub len: u64,
@@ -47,10 +61,15 @@ pub(super) struct Extent {
 struct Segment {
     len: u64,
     live: u64,
+    tier: u8,
 }
 
 pub(super) struct Store {
-    dir: PathBuf,
+    dirs: Dirs,
+    /// Bytes the fast drive may hold, and bytes of segments there now.
+    quota: u64,
+    fast_used: u64,
+    fast_peak: u64,
     limit: u64,
     segs: BTreeMap<u32, Segment>,
     active: Option<(u32, BufWriter<File>)>,
@@ -62,6 +81,22 @@ pub(super) struct Store {
     dead: Vec<u32>,
     disk: u64,
     disk_peak: u64,
+    /// No checkpoint will come back for these segments: delete them all
+    /// when the store goes, error or not.
+    pub ephemeral: bool,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if !self.ephemeral {
+            return;
+        }
+        self.active = None;
+        for &seg in self.segs.keys() {
+            let _ = std::fs::remove_file(self.path(seg));
+        }
+        self.remove_fast_dir();
+    }
 }
 
 pub(super) fn segment_name(seg: u32) -> String {
@@ -69,12 +104,18 @@ pub(super) fn segment_name(seg: u32) -> String {
 }
 
 impl Store {
-    pub fn new(dir: PathBuf) -> Self {
-        Self::with_limit(dir, SEGMENT)
+    /// `fast`: a directory on a faster drive and how many bytes of
+    /// segments it may hold.
+    pub fn new(dir: PathBuf, fast: Option<(PathBuf, u64)>) -> Self {
+        Self::with_limit(dir, fast, SEGMENT)
     }
-    fn with_limit(dir: PathBuf, limit: u64) -> Self {
+    fn with_limit(dir: PathBuf, fast: Option<(PathBuf, u64)>, limit: u64) -> Self {
+        let (fast_dir, quota) = fast.unwrap_or_default();
         Self {
-            dir,
+            dirs: std::sync::Arc::new([dir, fast_dir]),
+            quota,
+            fast_used: 0,
+            fast_peak: 0,
             limit,
             segs: BTreeMap::new(),
             active: None,
@@ -84,10 +125,30 @@ impl Store {
             dead: Vec::new(),
             disk: 0,
             disk_peak: 0,
+            ephemeral: false,
         }
     }
     fn path(&self, seg: u32) -> PathBuf {
-        self.dir.join(segment_name(seg))
+        self.dirs[self.segs[&seg].tier as usize].join(segment_name(seg))
+    }
+    pub fn dirs(&self) -> Dirs {
+        self.dirs.clone()
+    }
+    /// Bytes of segments on the fast drive now, and at most so far.
+    pub fn fast_bytes(&self) -> (u64, u64) {
+        (self.fast_used, self.fast_peak)
+    }
+    // Where a new segment goes: the fast drive while the quota and the
+    // drive's free space leave room for a whole segment.
+    fn tier_for_new(&self) -> u8 {
+        let fast = &self.dirs[1];
+        if fast.as_os_str().is_empty() || self.fast_used + self.limit > self.quota {
+            return 0;
+        }
+        match free_space(fast) {
+            Some(free) if free >= self.limit + RESERVE => 1,
+            _ => 0,
+        }
     }
     /// Bytes of segments on disk now, and at most so far.
     pub fn disk(&self) -> (u64, u64) {
@@ -119,13 +180,23 @@ impl Store {
         }
         if self.active.is_none() {
             let seg = self.next_seg;
-            self.next_seg += 1;
+            let tier = self.tier_for_new();
+            if tier == 1 {
+                std::fs::create_dir_all(&self.dirs[1])?;
+            }
             let f = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .write(true)
-                .open(self.path(seg))?;
-            self.segs.insert(seg, Segment::default());
+                .open(self.dirs[tier as usize].join(segment_name(seg)))?;
+            self.next_seg += 1;
+            self.segs.insert(
+                seg,
+                Segment {
+                    tier,
+                    ..Segment::default()
+                },
+            );
             self.active = Some((seg, BufWriter::with_capacity(WRITE, f)));
         }
         let (seg, f) = self.active.as_mut().unwrap();
@@ -135,6 +206,11 @@ impl Store {
         let off = s.len;
         s.len += bytes.len() as u64;
         s.live += bytes.len() as u64;
+        let tier = s.tier;
+        if tier == 1 {
+            self.fast_used += bytes.len() as u64;
+            self.fast_peak = self.fast_peak.max(self.fast_used);
+        }
         self.disk += bytes.len() as u64;
         self.disk_peak = self.disk_peak.max(self.disk);
         if self.unsynced.last() != Some(&seg) {
@@ -144,6 +220,7 @@ impl Store {
         match list.last_mut() {
             Some(e) if e.seg == seg && e.off + e.len == off => e.len += bytes.len() as u64,
             _ => list.push(Extent {
+                tier,
                 seg,
                 off,
                 len: bytes.len() as u64,
@@ -201,9 +278,14 @@ impl Store {
         for seg in std::mem::take(&mut self.dead) {
             // A dead segment can come back to life only if it is the active
             // one, and the active one is never marked dead.
-            if let Some(s) = self.segs.remove(&seg) {
+            if let Some(&s) = self.segs.get(&seg) {
+                let path = self.path(seg);
+                self.segs.remove(&seg);
                 self.disk -= s.len;
-                match std::fs::remove_file(self.path(seg)) {
+                if s.tier == 1 {
+                    self.fast_used -= s.len;
+                }
+                match std::fs::remove_file(path) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
                     _ => (),
                 }
@@ -215,10 +297,16 @@ impl Store {
     /// Persist segment lengths and every file's ranges.
     pub fn write_state(&self, mut put: impl FnMut(&[u8])) {
         put(&self.next_seg.to_le_bytes());
+        // Where the fast segments are: a resumed run finds them there even
+        // if its options name another fast directory, or none.
+        let fast = self.dirs[1].as_os_str().as_encoded_bytes();
+        put(&(fast.len() as u32).to_le_bytes());
+        put(fast);
         put(&(self.segs.len() as u32).to_le_bytes());
         for (seg, s) in &self.segs {
             put(&seg.to_le_bytes());
             put(&s.len.to_le_bytes());
+            put(&[s.tier]);
         }
         let mut files: Vec<_> = self.files.iter().collect();
         files.sort_unstable_by_key(|(f, _)| **f);
@@ -242,26 +330,39 @@ impl Store {
         let u32_ = |b: Vec<u8>| u32::from_le_bytes(b.try_into().unwrap());
         let u64_ = |b: Vec<u8>| u64::from_le_bytes(b.try_into().unwrap());
         self.next_seg = u32_(take(4)?);
+        let fast_len = u32_(take(4)?) as usize;
+        let fast = take(fast_len)?;
+        let saved_fast = if fast.is_empty() {
+            PathBuf::new()
+        } else {
+            // SAFETY: the bytes came from `as_encoded_bytes` of this
+            // platform's OsStr, written by this program.
+            PathBuf::from(unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(fast) })
+        };
         let mut segs = BTreeMap::new();
         for _ in 0..u32_(take(4)?) {
             let seg = u32_(take(4)?);
             let len = u64_(take(8)?);
-            if seg >= self.next_seg {
+            let tier = take(1)?[0];
+            if seg >= self.next_seg || tier > 1 || (tier == 1 && saved_fast.as_os_str().is_empty())
+            {
                 return Err("invalid segment".into());
             }
-            segs.insert(seg, Segment { len, live: 0 });
+            segs.insert(seg, Segment { len, live: 0, tier });
         }
         let mut files = HashMap::new();
         for _ in 0..u32_(take(4)?) {
             let file = u32_(take(4)?);
             let mut list = Vec::new();
             for _ in 0..u32_(take(4)?) {
-                let e = Extent {
+                let mut e = Extent {
+                    tier: 0,
                     seg: u32_(take(4)?),
                     off: u64_(take(8)?),
                     len: u64_(take(8)?),
                 };
                 let s: &mut Segment = segs.get_mut(&e.seg).ok_or("extent of unknown segment")?;
+                e.tier = s.tier;
                 if e.off.checked_add(e.len).is_none_or(|end| end > s.len) {
                     return Err("extent past its segment".into());
                 }
@@ -269,6 +370,10 @@ impl Store {
                 list.push(e);
             }
             files.insert(file, list);
+        }
+        if !saved_fast.as_os_str().is_empty() {
+            let dirs = [self.dirs[0].clone(), saved_fast];
+            self.dirs = std::sync::Arc::new(dirs);
         }
         self.segs = segs;
         self.files = files;
@@ -281,11 +386,13 @@ impl Store {
             .map(|(&seg, _)| seg)
             .collect();
         self.disk = 0;
+        self.fast_used = 0;
         for (&seg, s) in &self.segs {
+            let path = self.path(seg);
             let f = OpenOptions::new()
                 .write(true)
-                .open(self.dir.join(segment_name(seg)))
-                .map_err(|e| format!("segment {seg}: {e}"))?;
+                .open(&path)
+                .map_err(|e| format!("segment {}: {e}", path.display()))?;
             let len = f.metadata().map_err(|e| e.to_string())?.len();
             if len < s.len {
                 return Err("segment is shorter than recorded".into());
@@ -294,23 +401,59 @@ impl Store {
                 f.set_len(s.len).map_err(|e| e.to_string())?;
             }
             self.disk += s.len;
+            if s.tier == 1 {
+                self.fast_used += s.len;
+            }
         }
         self.disk_peak = self.disk;
+        self.fast_peak = self.fast_used;
         Ok(())
     }
     /// Delete segment files the store does not know.
     pub fn sweep(&self) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(seg) = name.strip_prefix("l-").and_then(|s| s.parse::<u32>().ok())
-                && !self.segs.contains_key(&seg)
-            {
-                std::fs::remove_file(entry.path())?;
+        for (tier, dir) in self.dirs.iter().enumerate() {
+            if dir.as_os_str().is_empty() || !dir.try_exists()? {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(seg) = name.strip_prefix("l-").and_then(|s| s.parse::<u32>().ok())
+                    && self.segs.get(&seg).is_none_or(|s| s.tier as usize != tier)
+                {
+                    std::fs::remove_file(entry.path())?;
+                }
             }
         }
         Ok(())
     }
+    /// Remove the fast directory if this store left nothing in it.
+    pub fn remove_fast_dir(&self) {
+        if !self.dirs[1].as_os_str().is_empty() {
+            let _ = std::fs::remove_dir(&self.dirs[1]);
+        }
+    }
+}
+
+/// Bytes free for this user on the drive that holds `dir`.
+#[cfg(unix)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    // The directory itself is made with its first segment: ask its nearest
+    // existing ancestor, which is on the same drive.
+    let dir = dir.ancestors().find(|d| d.exists())?;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `st` a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+#[cfg(not(unix))]
+fn free_space(_: &Path) -> Option<u64> {
+    // Without a portable query, trust the quota alone.
+    Some(u64::MAX)
 }
 
 /// Sequential reader over one file's ranges.
@@ -320,7 +463,7 @@ impl Store {
 /// ranges of one file are far apart: with many small ranges the second pass
 /// read several times the scratch it used.
 pub(super) struct Ranges {
-    dir: PathBuf,
+    dirs: Dirs,
     list: std::vec::IntoIter<Extent>,
     /// The open segment and where its cursor is.
     open: Option<(u32, File, u64)>,
@@ -332,9 +475,9 @@ pub(super) struct Ranges {
     fetched: u64,
 }
 impl Ranges {
-    pub fn new(dir: &Path, list: Vec<Extent>) -> Self {
+    pub fn new(dirs: Dirs, list: Vec<Extent>) -> Self {
         Self {
-            dir: dir.to_owned(),
+            dirs,
             list: list.into_iter(),
             open: None,
             window: Vec::new(),
@@ -361,7 +504,8 @@ impl Read for Ranges {
                     return Ok(0);
                 };
                 if !matches!(&self.open, Some((seg, ..)) if *seg == e.seg) {
-                    let f = File::open(self.dir.join(segment_name(e.seg)))?;
+                    let dir = &self.dirs[e.tier as usize];
+                    let f = File::open(dir.join(segment_name(e.seg)))?;
                     self.open = Some((e.seg, f, 0));
                 }
                 (self.off, self.left) = (e.off, e.len);
@@ -405,16 +549,16 @@ impl Read for Ranges {
 mod tests {
     use super::*;
 
-    fn read_all(dir: &Path, list: Vec<Extent>) -> Vec<u8> {
+    fn read_all(dirs: Dirs, list: Vec<Extent>) -> Vec<u8> {
         let mut out = Vec::new();
-        Ranges::new(dir, list).read_to_end(&mut out).unwrap();
+        Ranges::new(dirs, list).read_to_end(&mut out).unwrap();
         out
     }
 
     #[test]
     fn appends_wait_for_flush_and_readers_fetch_only_their_ranges() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Store::new(dir.path().to_owned());
+        let mut s = Store::new(dir.path().to_owned(), None);
         // Two files take turns, so every range of one is followed by bytes
         // of the other; file 1 also gets ranges larger than a window.
         let mut expect: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
@@ -444,7 +588,7 @@ mod tests {
             let total: u64 = list.iter().map(|e| e.len).sum();
             assert!(list.len() > 100);
             // Small requests go through the window.
-            let mut r = Ranges::new(dir.path(), list.clone());
+            let mut r = Ranges::new(s.dirs(), list.clone());
             let mut out = Vec::new();
             let mut piece = [0u8; 700];
             loop {
@@ -457,7 +601,7 @@ mod tests {
             assert!(out == expect[file as usize]);
             assert_eq!(r.fetched, total, "read past the ranges of file {file}");
             // Large requests bypass it.
-            let mut r = Ranges::new(dir.path(), list);
+            let mut r = Ranges::new(s.dirs(), list);
             let mut out = vec![0u8; total as usize];
             r.read_exact(&mut out).unwrap();
             assert!(out == expect[file as usize]);
@@ -469,7 +613,7 @@ mod tests {
     #[test]
     fn files_read_back_across_segments_and_space_returns() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Store::with_limit(dir.path().to_owned(), 100);
+        let mut s = Store::with_limit(dir.path().to_owned(), None, 100);
         let mut expect: HashMap<u32, Vec<u8>> = HashMap::new();
         for i in 0..200u32 {
             let file = i % 7;
@@ -479,7 +623,7 @@ mod tests {
         }
         s.flush().unwrap();
         for (file, bytes) in &expect {
-            assert_eq!(&read_all(dir.path(), s.extents(*file)), bytes);
+            assert_eq!(&read_all(s.dirs(), s.extents(*file)), bytes);
         }
         let on_disk = |d: &Path| std::fs::read_dir(d).unwrap().count();
         assert!(on_disk(dir.path()) > 10);
@@ -493,23 +637,35 @@ mod tests {
     }
 
     #[test]
-    fn state_cuts_later_appends() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = Store::with_limit(dir.path().to_owned(), 64);
+    fn state_cuts_later_appends_on_both_drives() {
+        let slow = tempfile::tempdir().unwrap();
+        let fast_root = tempfile::tempdir().unwrap();
+        let fast = fast_root.path().join("f");
+        // Room for three 64-byte segments on the fast drive.
+        let tiers = Some((fast.clone(), 3 * 64));
+        let mut s = Store::with_limit(slow.path().to_owned(), tiers.clone(), 64);
         for i in 0..40u32 {
             s.append(i % 3, &[i as u8; 10]).unwrap();
         }
         s.sync().unwrap();
+        let on = |d: &Path| std::fs::read_dir(d).map_or(0, |r| r.count());
+        assert_eq!(on(&fast), 3, "the first segments go to the fast drive");
+        assert!(on(slow.path()) >= 3, "the rest go to the scratch drive");
+        assert_eq!(s.fast_bytes(), (3 * 60, 3 * 60));
         let mut state = Vec::new();
         s.write_state(|b| state.extend_from_slice(b));
-        let saved: Vec<Vec<u8>> = (0..3).map(|f| read_all(dir.path(), s.extents(f))).collect();
+        let saved: Vec<Vec<u8>> = (0..3).map(|f| read_all(s.dirs(), s.extents(f))).collect();
+        assert!(s.extents(0).iter().any(|e| e.tier == 1));
+        assert!(s.extents(0).iter().any(|e| e.tier == 0));
         // Work after the state: more appends and a removal.
         for i in 0..25u32 {
             s.append(i % 4, &[0xEE; 9]).unwrap();
         }
         s.remove(1);
+        s.flush().unwrap();
         drop(s);
-        let mut r = Store::with_limit(dir.path().to_owned(), 64);
+        // Resumed without naming the fast drive: the state knows it.
+        let mut r = Store::with_limit(slow.path().to_owned(), None, 64);
         let mut at = 0;
         r.read_state(&mut |n| {
             let b = state[at..at + n].to_vec();
@@ -520,8 +676,39 @@ mod tests {
         assert_eq!(at, state.len());
         r.sweep().unwrap();
         for f in 0..3 {
-            assert_eq!(read_all(dir.path(), r.extents(f)), saved[f as usize]);
+            assert_eq!(read_all(r.dirs(), r.extents(f)), saved[f as usize]);
         }
         assert!(r.extents(3).is_empty());
+        assert_eq!(r.fast_bytes().0, 3 * 60);
+        // Freed fast segments go; an ephemeral store removes the rest.
+        for f in 0..3 {
+            r.remove(f);
+        }
+        r.collect().unwrap();
+        assert_eq!(on(&fast), 0);
+        r.ephemeral = true;
+        drop(r);
+        assert!(!fast.exists());
+    }
+
+    #[test]
+    fn fast_quota_is_reused_once_segments_go() {
+        let slow = tempfile::tempdir().unwrap();
+        let fast_root = tempfile::tempdir().unwrap();
+        let fast = fast_root.path().join("f");
+        let mut s = Store::with_limit(slow.path().to_owned(), Some((fast.clone(), 128)), 64);
+        s.append(0, &[1; 60]).unwrap();
+        s.append(1, &[2; 60]).unwrap();
+        s.append(2, &[3; 60]).unwrap();
+        assert_eq!(s.extents(2)[0].tier, 0, "quota full: scratch drive");
+        s.remove(0);
+        s.collect().unwrap();
+        s.append(3, &[4; 60]).unwrap();
+        s.append(4, &[5; 60]).unwrap();
+        s.flush().unwrap();
+        assert_eq!(s.extents(3)[0].tier, 1, "freed quota is used again");
+        assert_eq!(s.extents(4)[0].tier, 0, "and then it is full again");
+        assert_eq!(read_all(s.dirs(), s.extents(3)), vec![4; 60]);
+        assert_eq!(read_all(s.dirs(), s.extents(4)), vec![5; 60]);
     }
 }
