@@ -9,6 +9,12 @@
 //! 4. Validates the COPC: header count, COPC info and the full hierarchy.
 //! 5. If `untwine` is on the PATH, runs it on the same input for comparison.
 //! 6. Writes `report.json` and `report.html` in the work directory.
+//!
+//! Every conversion keeps checkpoints, so a bench cut short by a power cut or
+//! a sleeping laptop continues with `--resume`. When the work directory is on
+//! the same volume as the program, the program first copies itself to the
+//! system temporary directory and runs from there: a removable drive that is
+//! unmounted and mounted again would otherwise take the running code with it.
 use crate::{Result, mosaic};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,7 +31,12 @@ use std::{
 };
 
 const GIB: u64 = 1 << 30;
-const HELP: &str = "nivora bench [INPUT.laz] [--size-gb N] [--ram-mib 1024] [--work DIR] [--wkt FILE] [--no-kill] [--no-untwine] [--yes]";
+const HELP: &str = "nivora bench [INPUT.laz] [--size-gb N] [--ram-mib 1024] [--work DIR] [--wkt FILE] [--no-kill] [--no-untwine] [--resume] [--yes]";
+/// Checkpoint interval of the clean run: often enough that an interruption
+/// costs little, rarely enough not to change its time.
+const CLEAN_CHECKPOINT_SECS: &str = "30";
+/// Set in the copy that runs from the temporary directory; holds the original.
+const RELOCATED: &str = "NIVORA_BENCH_FROM";
 
 struct Options {
     input: Option<PathBuf>,
@@ -35,6 +46,7 @@ struct Options {
     wkt: Option<PathBuf>,
     kill: bool,
     untwine: bool,
+    resume: bool,
     yes: bool,
 }
 
@@ -47,6 +59,7 @@ fn parse(args: &[String]) -> Result<Options> {
         wkt: None,
         kill: true,
         untwine: true,
+        resume: false,
         yes: false,
     };
     let mut it = args.iter();
@@ -62,6 +75,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--wkt" => o.wkt = Some(value()?.into()),
             "--no-kill" => o.kill = false,
             "--no-untwine" => o.untwine = false,
+            "--resume" => o.resume = true,
             "--yes" | "-y" => o.yes = true,
             "-h" | "--help" => return Err(HELP.into()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n{HELP}").into()),
@@ -121,6 +135,15 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     fs::create_dir_all(&work)?;
     let work = fs::canonicalize(&work)?;
+    let _copy = run_from_temp(&work)?;
+    let previous: Value = if o.resume {
+        fs::read(work.join("report.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     let machine = machine(&work);
     let header = las::Reader::from_path(&input)?.header().clone();
     let tile_points = header.number_of_points();
@@ -202,16 +225,22 @@ pub fn run(args: &[String]) -> Result<()> {
 
     let source = if copies > 1 {
         let big = work.join(format!("mosaic-{copies}.laz"));
-        let _ = fs::remove_file(&big);
-        println!("Building {} …", big.display());
-        let t = Instant::now();
-        let points = mosaic::mosaic(&input, &big, copies, (copies as f64).sqrt().ceil() as u64)?;
-        report["mosaic"] = json!({"copies": copies, "points": points, "bytes": fs::metadata(&big)?.len(), "seconds": t.elapsed().as_secs_f64()});
-        big
+        let kept = &previous["mosaic"];
+        if kept["copies"].as_u64() == Some(copies)
+            && kept["bytes"].as_u64().is_some()
+            && fs::metadata(&big).ok().map(|m| m.len()) == kept["bytes"].as_u64()
+        {
+            println!("Reusing {} …", big.display());
+            report["mosaic"] = kept.clone();
+            big
+        } else {
+            mosaic_fresh(&input, big, copies, &mut report)?
+        }
     } else {
         input.clone()
     };
     let points = las::Reader::from_path(&source)?.header().number_of_points();
+
     let source_bytes = fs::metadata(&source)?.len();
     report["input"] = json!({"points": points, "bytes": source_bytes, "replicated": copies > 1});
     save(&report)?;
@@ -231,7 +260,7 @@ pub fn run(args: &[String]) -> Result<()> {
             vec!["--wkt".into(), local.display().to_string()]
         }
     };
-    let convert = |resume: bool| -> Command {
+    let convert = |checkpoint_secs: &str| -> Command {
         let mut c = Command::new(&exe);
         c.arg("convert")
             .arg(&source)
@@ -240,10 +269,8 @@ pub fn run(args: &[String]) -> Result<()> {
             .args(&wkt_args)
             .args(["--ram-mib", &o.ram.to_string()])
             .arg("--spill-dir")
-            .arg(&tmp);
-        if resume {
-            c.args(["--resume", "--checkpoint-secs", "5"]);
-        }
+            .arg(&tmp)
+            .args(["--resume", "--checkpoint-secs", checkpoint_secs]);
         c
     };
     let reset = || -> Result<()> {
@@ -253,9 +280,11 @@ pub fn run(args: &[String]) -> Result<()> {
         let mut lock = out.as_os_str().to_owned();
         lock.push(".lock");
         let _ = fs::remove_file(lock);
-        let mut cp = out.as_os_str().to_owned();
-        cp.push(".checkpoints");
-        let _ = fs::remove_dir_all(PathBuf::from(cp));
+        let _ = fs::remove_dir_all(checkpoints(&out));
+        // A resumable run leaves a receipt that would refuse a missing output.
+        let mut receipt = out.as_os_str().to_owned();
+        receipt.push(".nivora.json");
+        let _ = fs::remove_file(receipt);
         Ok(())
     };
 
@@ -288,17 +317,31 @@ pub fn run(args: &[String]) -> Result<()> {
         save(&report)?;
     }
 
-    // 2. Clean conversion under the RAM ceiling.
-    reset()?;
-    println!("Nivora, clean run …");
+    // 2. Clean conversion under the RAM ceiling. It keeps checkpoints like
+    // any other run; after an interruption `--resume` continues it, and its
+    // time is then reported as not comparable.
+    // Checkpoints mean nothing without the scratch they describe.
+    let continued = o.resume && checkpoints(&out).is_dir() && tmp.is_dir();
+    if !continued {
+        reset()?;
+    }
+    println!(
+        "Nivora, clean run{} …",
+        if continued { ", continued" } else { "" }
+    );
     let clean = measure(
-        convert(false),
+        convert(CLEAN_CHECKPOINT_SECS),
         &[tmp.clone(), out.clone()],
         None,
         &work.join("clean.log"),
     )?;
     println!("  {}", clean.line());
     let mut row = clean.json();
+    row["checkpoint_secs"] = json!(CLEAN_CHECKPOINT_SECS.parse::<u64>()?);
+    if continued {
+        row["continued_after_interruption"] = json!(true);
+        row["time_comparable"] = json!(false);
+    }
     if !clean.ok {
         report["nivora"] = row;
         save(&report)?;
@@ -329,7 +372,7 @@ pub fn run(args: &[String]) -> Result<()> {
         for i in 0..2 {
             println!("Resumable run, killed after {:.0} s …", after.as_secs_f64());
             let r = measure(
-                convert(true),
+                convert("5"),
                 &[tmp.clone(), out.clone()],
                 Some(after),
                 &work.join(format!("kill{i}.log")),
@@ -347,7 +390,7 @@ pub fn run(args: &[String]) -> Result<()> {
             None => {
                 println!("Resuming to the end …");
                 let r = measure(
-                    convert(true),
+                    convert("5"),
                     &[tmp.clone(), out.clone()],
                     None,
                     &work.join("resume.log"),
@@ -379,6 +422,105 @@ pub fn run(args: &[String]) -> Result<()> {
     save(&report)?;
     println!("Report: {}", work.join("report.html").display());
     Ok(())
+}
+
+fn mosaic_fresh(input: &Path, big: PathBuf, copies: u64, report: &mut Value) -> Result<PathBuf> {
+    let _ = fs::remove_file(&big);
+    println!("Building {} …", big.display());
+    let t = Instant::now();
+    let points = mosaic::mosaic(input, &big, copies, (copies as f64).sqrt().ceil() as u64)?;
+    report["mosaic"] = json!({"copies": copies, "points": points, "bytes": fs::metadata(&big)?.len(), "seconds": t.elapsed().as_secs_f64()});
+    Ok(big)
+}
+
+fn checkpoints(out: &Path) -> PathBuf {
+    let mut cp = out.as_os_str().to_owned();
+    cp.push(".checkpoints");
+    PathBuf::from(cp)
+}
+
+/// Volume identity of a path: the device on Unix, the drive prefix elsewhere.
+fn volume(p: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(p).ok().map(|m| m.dev().to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let p = fs::canonicalize(p).ok()?;
+        p.components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+    }
+}
+
+/// The program must not live on the volume it fills with work, unless the
+/// temporary directory is on that volume too and there is nowhere better.
+fn should_copy(exe: Option<String>, work: Option<String>, temp: Option<String>) -> bool {
+    match (exe, work, temp) {
+        (Some(e), Some(w), Some(t)) => e == w && t != w,
+        _ => false,
+    }
+}
+
+/// Deletes the temporary copy of the program when the bench ends.
+struct TempCopy(PathBuf);
+impl Drop for TempCopy {
+    fn drop(&mut self) {
+        // Unix lets a running program delete its own file; Windows does not,
+        // and the copy then stays in the temporary directory.
+        let _ = fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Restart the bench from a copy in the temporary directory when the program
+/// sits on the work volume. Returns the guard of the copy in that restarted
+/// process, and never returns in the original one.
+fn run_from_temp(work: &Path) -> Result<Option<TempCopy>> {
+    let exe = std::env::current_exe()?;
+    if std::env::var_os(RELOCATED).is_some() {
+        return Ok(Some(TempCopy(exe)));
+    }
+    let temp = std::env::temp_dir();
+    if !should_copy(volume(&exe), volume(work), volume(&temp)) {
+        return Ok(None);
+    }
+    let dir = temp.join(format!("nivora-bench-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let copy = dir.join(exe.file_name().ok_or("program has no file name")?);
+    fs::copy(&exe, &copy)?;
+    println!(
+        "Running from {} so that the work volume can be unmounted without stopping the program.",
+        copy.display()
+    );
+    let mut c = Command::new(&copy);
+    c.args(std::env::args_os().skip(1)).env(RELOCATED, &exe);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = c.exec();
+        let _ = fs::remove_dir_all(&dir);
+        Err(format!("cannot start {}: {e}", copy.display()).into())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = c.status()?;
+        let _ = fs::remove_dir_all(&dir);
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+#[test]
+fn copies_only_off_the_work_volume() {
+    let s = |v: &str| Some(v.to_owned());
+    assert!(should_copy(s("ssd"), s("ssd"), s("internal")));
+    assert!(!should_copy(s("internal"), s("ssd"), s("internal")));
+    assert!(!should_copy(s("ssd"), s("ssd"), s("ssd")));
+    assert!(!should_copy(None, s("ssd"), s("internal")));
 }
 
 fn has_crs(h: &las::Header) -> bool {
@@ -437,7 +579,8 @@ fn dir_size(p: &Path) -> u64 {
     }
 }
 
-/// Run a converter, sampling disk use every half second, optionally killing it.
+/// Run a converter, sampling disk use (every half second, or less often when
+/// the walk is slow), optionally killing it.
 fn measure(
     mut cmd: Command,
     watch: &[PathBuf],
@@ -452,9 +595,16 @@ fn measure(
         let (stop, disk, watch) = (stop.clone(), disk.clone(), watch.to_vec());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
+                let t = Instant::now();
                 let used: u64 = watch.iter().map(|p| dir_size(p)).sum();
                 disk.fetch_max(used, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(500));
+                // Walking tens of thousands of scratch files is itself disk
+                // work: keep it under a tenth of the time.
+                let pause = (t.elapsed() * 9).max(Duration::from_millis(500));
+                let until = Instant::now() + pause;
+                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         })
     };
