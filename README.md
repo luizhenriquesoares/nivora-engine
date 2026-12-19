@@ -69,6 +69,71 @@ detected by its checksum and the conversion restarts from the beginning.
 
 [Design, measurements and limitations](benchmark/v08/README.md)
 
+### How the partitioned route works
+
+```mermaid
+flowchart LR
+  IN[(Input LAZ)] --> DEC
+
+  subgraph P1[Pass 1 · read, route, store]
+    DEC[Parallel LAZ decode<br/>one chunk per core] --> RT[Router<br/>adaptive octree of partitions<br/>occupancy grids on inner nodes]
+    RT --> POOL[RAM pool<br/>one buffer per partition<br/>largest evicted first]
+    RT -.->|partition full| SPLIT[Split into 8 children<br/>replay stored points]
+    POOL --> COD[Column codec<br/>SIMD byte transpose · zigzag/delta · zstd 3]
+    COD -.->|end of input| SEAL[Seal<br/>flush all · drop grids]
+  end
+
+  subgraph SC[Scratch]
+    LOG[Sequential log<br/>256 MiB segments · 4 MiB writes]
+    FAST[(Fast disk<br/>--fast-spill-dir up to --fast-spill-gib)]
+    SLOW[(Large disk<br/>--spill-dir)]
+    IDX[Extent index per partition<br/>disk · segment · offset · length]
+    LOG --> FAST
+    LOG --> SLOW
+  end
+
+  COD --> LOG
+  COD --> IDX
+
+  subgraph P2[Pass 2 · build the COPC in tree order]
+    UNITS[Units in depth-first order<br/>small neighbours grouped] --> LOAD[Loader thread<br/>gathered reads for groups ≤ 16 MiB<br/>streamed reads otherwise]
+    LOAD --> SPLIT2[Decode · split into nodes]
+    SPLIT2 --> EMIT[Emitter<br/>LAZ chunk per node]
+    EMIT --> HIER[Hierarchy entries<br/>append-only log · chunk table at the end]
+  end
+
+  IDX --> UNITS
+  LOG --> LOAD
+  EMIT --> OUT[(COPC<br/>4 MiB writes)]
+  HIER --> OUT
+
+  GOV[RAM governor<br/>--ram-mib] -.-> POOL
+  CK[Checkpoints<br/>--resume · --checkpoint-secs] -.-> P1
+  CK -.-> P2
+```
+
+- **Pass 1** decodes the input once. Every point goes to one partition of an
+  adaptive octree; inner nodes keep an occupancy grid that decides which
+  points stay at the upper levels. Points wait in a RAM pool and the largest
+  buffers are written out first.
+- **Scratch** is one append-only log of 256 MiB segments, written in 4 MiB
+  blocks, plus an extent index per partition. Blocks are column-encoded
+  (byte transpose with NEON or SSE2, zigzag and delta for GPS time and
+  color) and compressed with zstd level 3. With `--fast-spill-dir` the log
+  fills a fast drive up to `--fast-spill-gib`, keeping 4 GiB free, and
+  continues on `--spill-dir`.
+- **Sealing** writes what is left in RAM and drops the occupancy grids, which
+  pass 2 does not need.
+- **Pass 2** walks the partitions in depth-first tree order. A loader thread
+  reads each group of small neighbouring partitions in as few disk requests
+  as possible, decodes it and splits it into COPC nodes. The emitter encodes
+  each node as a LAZ chunk and writes the COPC in order; hierarchy entries go
+  to an append-only log and the chunk table is written at the end.
+- **Across both passes** the RAM governor shrinks the pool to stay under
+  `--ram-mib`, and checkpoints let `--resume` continue after a crash with
+  byte-identical output.
+
+
 ## Adaptive compact conversion · v0.7.0
 
 Compact mode now schedules adjacent octants together when their records and
