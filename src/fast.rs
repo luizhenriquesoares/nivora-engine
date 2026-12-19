@@ -521,7 +521,8 @@ pub fn convert(
         number_of_points_by_return: counts,
     });
     head.offset_to_point_data = u32::try_from(375 + headers.len())?;
-    let mut w = BufWriter::new(out);
+    // Node chunks leave in large sequential writes, not one write each.
+    let mut w = BufWriter::with_capacity(4 << 20, out);
     head.write_to(&mut w)?;
     w.write_all(&headers)?;
     let ptr = w.stream_position()?;

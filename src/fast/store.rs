@@ -8,15 +8,32 @@
 //! count, and each partition keeps the list of byte ranges it owns. A
 //! segment is deleted once nothing in it is referenced. Reading a partition
 //! back follows its ranges; the bytes are the same blocks as before.
+//!
+//! Both directions move large requests. Appends gather in a buffer and
+//! reach the file a few megabytes at a time, not one write per partition.
+//! A reader fetches exactly the bytes of its ranges: they lie far apart in
+//! the log, and anything read past the end of one is thrown away.
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
-    io::{BufReader, Read, Seek, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 /// Segments roll over at this size, so space comes back in pieces.
 const SEGMENT: u64 = 256 << 20;
+/// Appends reach the file in pieces of this size.
+const WRITE: usize = 4 << 20;
+/// Most bytes of a range that one read fetches.
+const WINDOW: usize = 1 << 20;
+
+/// Bytes every finished reader of this process fetched from segments.
+static FETCHED: AtomicU64 = AtomicU64::new(0);
+/// Scratch bytes read back so far, for the run's statistics.
+pub(super) fn fetched() -> u64 {
+    FETCHED.load(Relaxed)
+}
 
 /// A byte range of one segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +53,7 @@ pub(super) struct Store {
     dir: PathBuf,
     limit: u64,
     segs: BTreeMap<u32, Segment>,
-    active: Option<(u32, File)>,
+    active: Option<(u32, BufWriter<File>)>,
     /// Segments written since the last `sync`.
     unsynced: Vec<u32>,
     files: HashMap<u32, Vec<Extent>>,
@@ -76,10 +93,19 @@ impl Store {
     pub fn disk(&self) -> (u64, u64) {
         (self.disk, self.disk_peak)
     }
+    /// The ranges of `file`. Readers open segments on their own, so `flush`
+    /// comes first.
     pub fn extents(&self, file: u32) -> Vec<Extent> {
+        debug_assert!(
+            self.active
+                .as_ref()
+                .is_none_or(|(_, f)| f.buffer().is_empty()),
+            "flush before reading the log back"
+        );
         self.files.get(&file).cloned().unwrap_or_default()
     }
-    /// Append `bytes` to the end of the log on behalf of `file`.
+    /// Append `bytes` to the end of the log on behalf of `file`. They may
+    /// wait in the write buffer until `flush`.
     pub fn append(&mut self, file: u32, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -89,7 +115,7 @@ impl Store {
             .as_ref()
             .is_some_and(|(seg, _)| self.segs[seg].len + bytes.len() as u64 > self.limit);
         if full {
-            self.close_active();
+            self.close_active()?;
         }
         if self.active.is_none() {
             let seg = self.next_seg;
@@ -100,7 +126,7 @@ impl Store {
                 .write(true)
                 .open(self.path(seg))?;
             self.segs.insert(seg, Segment::default());
-            self.active = Some((seg, f));
+            self.active = Some((seg, BufWriter::with_capacity(WRITE, f)));
         }
         let (seg, f) = self.active.as_mut().unwrap();
         let seg = *seg;
@@ -125,11 +151,20 @@ impl Store {
         }
         Ok(())
     }
-    fn close_active(&mut self) {
-        if let Some((seg, _)) = self.active.take()
-            && self.segs[&seg].live == 0
-        {
-            self.dead.push(seg);
+    fn close_active(&mut self) -> std::io::Result<()> {
+        if let Some((seg, mut f)) = self.active.take() {
+            f.flush()?;
+            if self.segs[&seg].live == 0 {
+                self.dead.push(seg);
+            }
+        }
+        Ok(())
+    }
+    /// Hand every appended byte to its segment file.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.active {
+            Some((_, f)) => f.flush(),
+            None => Ok(()),
         }
     }
     /// Forget `file`. Its segments go once nothing else lives in them.
@@ -148,9 +183,10 @@ impl Store {
     }
     /// Make every byte appended so far durable.
     pub fn sync(&mut self) -> std::io::Result<()> {
+        self.flush()?;
         for seg in std::mem::take(&mut self.unsynced) {
             match &self.active {
-                Some((a, f)) if *a == seg => super::fsync(f)?,
+                Some((a, f)) if *a == seg => super::fsync(f.get_ref())?,
                 _ => {
                     if let Ok(f) = OpenOptions::new().write(true).open(self.path(seg)) {
                         super::fsync(&f)?;
@@ -278,11 +314,22 @@ impl Store {
 }
 
 /// Sequential reader over one file's ranges.
+///
+/// It fetches exactly the bytes of each range, at most a window per read.
+/// A buffered reader refills its whole buffer after every jump, and the
+/// ranges of one file are far apart: with many small ranges the second pass
+/// read several times the scratch it used.
 pub(super) struct Ranges {
     dir: PathBuf,
     list: std::vec::IntoIter<Extent>,
-    open: Option<(u32, BufReader<File>)>,
+    /// The open segment and where its cursor is.
+    open: Option<(u32, File, u64)>,
+    window: Vec<u8>,
+    at: usize,
+    /// Where the rest of the current range starts, and its length.
+    off: u64,
     left: u64,
+    fetched: u64,
 }
 impl Ranges {
     pub fn new(dir: &Path, list: Vec<Extent>) -> Self {
@@ -290,8 +337,17 @@ impl Ranges {
             dir: dir.to_owned(),
             list: list.into_iter(),
             open: None,
+            window: Vec::new(),
+            at: 0,
+            off: 0,
             left: 0,
+            fetched: 0,
         }
+    }
+}
+impl Drop for Ranges {
+    fn drop(&mut self) {
+        FETCHED.fetch_add(self.fetched, Relaxed);
     }
 }
 impl Read for Ranges {
@@ -299,30 +355,48 @@ impl Read for Ranges {
         if buf.is_empty() {
             return Ok(0);
         }
-        while self.left == 0 {
-            let Some(e) = self.list.next() else {
-                return Ok(0);
-            };
-            let reuse = matches!(&self.open, Some((seg, _)) if *seg == e.seg);
-            if !reuse {
-                let f = File::open(self.dir.join(segment_name(e.seg)))?;
-                self.open = Some((e.seg, BufReader::with_capacity(1 << 20, f)));
+        if self.at == self.window.len() {
+            while self.left == 0 {
+                let Some(e) = self.list.next() else {
+                    return Ok(0);
+                };
+                if !matches!(&self.open, Some((seg, ..)) if *seg == e.seg) {
+                    let f = File::open(self.dir.join(segment_name(e.seg)))?;
+                    self.open = Some((e.seg, f, 0));
+                }
+                (self.off, self.left) = (e.off, e.len);
             }
-            let r = &mut self.open.as_mut().unwrap().1;
-            // Ranges of one file are in write order, so a seek is usually a
-            // short step forward inside the buffer.
-            let at = r.stream_position()?;
-            if at != e.off {
-                r.seek_relative(e.off as i64 - at as i64)?;
+            let (_, f, cursor) = self.open.as_mut().unwrap();
+            if *cursor != self.off {
+                f.seek(SeekFrom::Start(self.off))?;
             }
-            self.left = e.len;
+            // A large request takes its bytes straight from the segment.
+            let direct = buf.len() >= WINDOW;
+            let want =
+                self.left
+                    .min(if direct { buf.len() } else { WINDOW } as u64) as usize;
+            *cursor = u64::MAX;
+            if direct {
+                f.read_exact(&mut buf[..want])?;
+            } else {
+                self.window.resize(want, 0);
+                self.at = 0;
+                if let Err(e) = f.read_exact(&mut self.window) {
+                    self.window.clear();
+                    return Err(e);
+                }
+            }
+            *cursor = self.off + want as u64;
+            self.off += want as u64;
+            self.left -= want as u64;
+            self.fetched += want as u64;
+            if direct {
+                return Ok(want);
+            }
         }
-        let want = buf.len().min(self.left as usize);
-        let n = self.open.as_mut().unwrap().1.read(&mut buf[..want])?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        self.left -= n as u64;
+        let n = buf.len().min(self.window.len() - self.at);
+        buf[..n].copy_from_slice(&self.window[self.at..self.at + n]);
+        self.at += n;
         Ok(n)
     }
 }
@@ -338,6 +412,61 @@ mod tests {
     }
 
     #[test]
+    fn appends_wait_for_flush_and_readers_fetch_only_their_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::new(dir.path().to_owned());
+        // Two files take turns, so every range of one is followed by bytes
+        // of the other; file 1 also gets ranges larger than a window.
+        let mut expect: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        for i in 0..300usize {
+            let file = i % 2;
+            let len = if file == 1 && i % 50 == 1 {
+                WINDOW * 2 + 12_345
+            } else {
+                1 + i * 37 % 5000
+            };
+            let bytes: Vec<u8> = (0..len).map(|k| (i * 131 + k * 7) as u8).collect();
+            s.append(file as u32, &bytes).unwrap();
+            expect[file].extend(&bytes);
+        }
+        // Nothing larger than the write buffer has reached the file yet.
+        let on_disk = std::fs::metadata(dir.path().join(segment_name(0)))
+            .unwrap()
+            .len();
+        assert!(on_disk < s.disk().0);
+        s.flush().unwrap();
+        let on_disk = std::fs::metadata(dir.path().join(segment_name(0)))
+            .unwrap()
+            .len();
+        assert_eq!(on_disk, s.disk().0);
+        for file in 0..2u32 {
+            let list = s.extents(file);
+            let total: u64 = list.iter().map(|e| e.len).sum();
+            assert!(list.len() > 100);
+            // Small requests go through the window.
+            let mut r = Ranges::new(dir.path(), list.clone());
+            let mut out = Vec::new();
+            let mut piece = [0u8; 700];
+            loop {
+                let n = r.read(&mut piece).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&piece[..n]);
+            }
+            assert!(out == expect[file as usize]);
+            assert_eq!(r.fetched, total, "read past the ranges of file {file}");
+            // Large requests bypass it.
+            let mut r = Ranges::new(dir.path(), list);
+            let mut out = vec![0u8; total as usize];
+            r.read_exact(&mut out).unwrap();
+            assert!(out == expect[file as usize]);
+            assert_eq!(r.fetched, total);
+            assert_eq!(r.read(&mut piece).unwrap(), 0);
+        }
+    }
+
+    #[test]
     fn files_read_back_across_segments_and_space_returns() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::with_limit(dir.path().to_owned(), 100);
@@ -348,6 +477,7 @@ mod tests {
             s.append(file, &bytes).unwrap();
             expect.entry(file).or_default().extend(&bytes);
         }
+        s.flush().unwrap();
         for (file, bytes) in &expect {
             assert_eq!(&read_all(dir.path(), s.extents(*file)), bytes);
         }
