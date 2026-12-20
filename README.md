@@ -194,10 +194,18 @@ threads). Input, scratch and output were all on one USB hard disk.
 | Output | 85.7 GB COPC, 154,769 nodes |
 | Validation | every point counted in the COPC |
 
-This is the first 80 GB conversion inside the 1 GiB budget. It is a single
-run, without the kill-and-resume step, on a build with dropped grids but
-without the NEON codec. The time is bound by the hard disk; the same machine
-converts 8.7 million points/s from its internal SSD.
+This is the first 80 GB conversion inside the 1 GiB budget, without the
+kill-and-resume step, on a build with dropped grids but without the NEON
+codec. The time is bound by the hard disk; the same machine converts 8.7
+million points/s from its internal SSD.
+
+A second run with the NEON codec and EPSG:25831 WKT, on the same disk the
+next hour, took **2 h 1 min (7,262 s)** at **623 MiB** peak RSS: read 38 min,
+index 68 min, encode 15 min, with the same 91.1 GB of scratch and the same
+154,769 nodes. Its read and encode stages ran about 50% slower, so the
+difference reflects the hard disk, not the build: two runs on one USB disk
+vary by at least 20%, and they do not compare codec versions. The COPC opens
+in Nivora Studio.
 
 ### First 80 GB conversion · synthetic
 
