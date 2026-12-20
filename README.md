@@ -30,7 +30,7 @@ output on every run.
 
 | | |
 |---|---|
-| **Real 80 GB** | 5.66 billion real ICGC points, 80.23 GB LAZ, into one COPC in 1 h 40 min with 640 MiB peak RSS, on a USB hard disk |
+| **Real 80 GB** | 5.66 billion real ICGC points, 80.23 GB LAZ, into one COPC in 1 h 40 min with 640 MiB peak RSS (623 MiB on a second run), on a USB hard disk |
 | **Scale** | 21.7 billion points, 86 GB LAZ, into one 97 GB COPC |
 | **Speed** | 2.36 billion points in 4 min 30 s on a MacBook Air M4 |
 | **Memory** | 856 MiB peak RSS for that run with `--ram-mib 1024` |
@@ -180,24 +180,29 @@ after normalizing the LAS producer field.
 ### 80 GB of real data · ICGC Barcelona
 
 276 adjacent LiDAR Territorial tiles of Barcelona, merged into one 80.23 GB
-LAZ with 5,662,799,586 points (PF8, RGB and NIR), converted with
-`nivora bench` and `--ram-mib 1024` on a MacBook Air M4 (16 GiB RAM, ten
+LAZ with 5,662,799,586 points (PF8, RGB and NIR), converted twice with
+`--ram-mib 1024` on a MacBook Air M4 (16 GiB RAM, ten
 threads). Input, scratch and output were all on one USB hard disk.
 
-| | |
-|---|---:|
-| Conversion time | **1 h 40 min** (6,003 s) |
-| Read / index / encode | 25 / 65 / 10 min |
-| Throughput | 0.94 million points/s |
-| Peak RSS | **640 MiB** |
-| Peak scratch | 91.1 GB |
-| Output | 85.7 GB COPC, 154,769 nodes |
-| Validation | every point counted in the COPC |
+| | Run 1 · `nivora bench` | Run 2 · `nivora convert` |
+|---|---:|---:|
+| Build | dropped grids | dropped grids + NEON codec |
+| Conversion time | **1 h 40 min** (6,003 s) | 2 h 01 min (7,262 s) |
+| Read / index / encode | 25 / 65 / 10 min | 38 / 68 / 15 min |
+| Throughput | 0.94 million points/s | 0.78 million points/s |
+| Peak RSS | **640 MiB** | **623 MiB** |
+| Peak scratch | 91.1 GB | 91.1 GB, each byte written and read once |
+| Output | 85.7 GB COPC, 154,769 nodes | 85.7 GB COPC, 154,769 nodes, EPSG:25831 |
+| Validation | every point counted in the COPC | point count matches the input |
 
-This is the first 80 GB conversion inside the 1 GiB budget. It is a single
-run, without the kill-and-resume step, on a build with dropped grids but
-without the NEON codec. The time is bound by the hard disk; the same machine
-converts 8.7 million points/s from its internal SSD.
+Both runs stayed under the 1 GiB budget. Neither included a kill and
+resume. The second run was slower on the same disk even though its codec is
+faster: the time is bound by the hard disk, and the second run probably
+wrote its scratch to a fuller, slower part of the platter, so the two runs
+do not compare the builds. On this data 9% of the points were replayed after partition splits
+(16.6 min), and almost every second-pass partition was large enough to be
+streamed rather than gathered (45 gathered reads, 45,148 streamed ranges).
+The same machine converts 8.7 million points/s from its internal SSD.
 
 ### First 80 GB conversion · synthetic
 
