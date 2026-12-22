@@ -63,4 +63,8 @@ Treat 128 MiB as a minimum mode: it leaves almost no margin.
 
 - An input whose points follow no spatial order keeps every grid in memory, so
   its peak still grows with the cloud.
-- Lower ceilings write more scratch.
+- Lower ceilings write more scratch. On the 93.4M point input (1.36 GB LAZ) it
+  peaked at 1.85 GB at 512 MiB, 2.00 GB at 256 MiB with four workers and
+  2.40 GB at 128 MiB.
+- At 512 MiB the build before `eb6ecda` peaked lower, at 250 to 257 MiB, because
+  it ran five workers instead of eight. Choose 256 MiB when memory matters.

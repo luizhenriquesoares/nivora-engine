@@ -49,6 +49,7 @@ target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1024 --resu
 ```
 
 If the input has no coordinate system, add `--wkt crs.wkt` to both commands.
+Use `--ram-mib 256` to keep memory low; see [low memory](#low-memory).
 To resume an interrupted conversion, run the same command again with the
 input unchanged. Prebuilt Windows, macOS and Linux archives come from the
 [build workflow](.github/workflows/release.yml).
@@ -80,7 +81,7 @@ nivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition
 | Route | When | Trade-off |
 |---|---|---|
 | Memory | The input fits the budget | Fastest, no scratch |
-| Partition (v0.8) | Default for large inputs with `--ram-mib` | Decodes once, about 1.3x the LAZ size in scratch |
+| Partition (v0.8) | Default for large inputs with `--ram-mib` | Decodes once, about 1.1x to 1.8x the LAZ size in scratch, more at low budgets |
 | Compact | `--compact`, little free disk | Smallest scratch, rereads the source |
 | Disk | `--disk`, plenty of disk | Whole records on scratch files |
 
