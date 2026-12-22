@@ -83,9 +83,14 @@ fn lane_mib(width: usize, limit: usize) -> usize {
     8 + (width * BLOCK).div_ceil(1 << 20) + (width * limit).div_ceil(1 << 20)
 }
 
-/// Workers that fit in half of the ceiling, the half `Budgets` leaves free.
+/// Workers that fit in a quarter of the ceiling. `Budgets` leaves half of it
+/// free, but a worker really holds up to one and a half times `lane_mib`, so
+/// filling that half reaches the ceiling. Up to four workers may still use the
+/// whole half, or small ceilings would leave most cores idle.
 pub fn workers(ram: u64, width: usize, limit: usize) -> usize {
-    (ram as usize / 2 / lane_mib(width, limit)).max(1)
+    let fit = |mib: usize| mib / lane_mib(width, limit);
+    let ram = ram as usize;
+    fit(ram / 4).max(fit(ram / 2).min(4)).max(1)
 }
 
 impl Budgets {
@@ -2510,7 +2515,14 @@ mod tests {
 
     #[test]
     fn budgets_stay_inside_hint() {
-        for (ram, threads) in [(128, 4), (256, 8), (512, 10), (1024, 10), (4096, 32)] {
+        for (ram, threads) in [
+            (128, 4),
+            (256, 4),
+            (256, 8),
+            (512, 10),
+            (1024, 10),
+            (4096, 32),
+        ] {
             let b = Budgets::new(Some(ram), 36, 100_000, threads);
             let half = (ram as usize) << 19;
             assert!(b.pool <= half * 6 / 10 + half, "{b:?}");
@@ -2520,7 +2532,9 @@ mod tests {
         }
         assert_eq!(Budgets::new(Some(512), 1024, 60_000, 4).part, 240_000);
         assert_eq!(workers(128, 36, 100_000), 4);
-        assert_eq!(workers(256, 36, 100_000), 8);
+        assert_eq!(workers(256, 36, 100_000), 4);
+        assert_eq!(workers(512, 36, 100_000), 8);
+        assert_eq!(workers(1024, 36, 100_000), 16);
         assert_eq!(workers(128, 300, 100_000), 1);
     }
 
