@@ -232,20 +232,29 @@ fn run() -> Result<()> {
         return Err("threads must be 1..256".into());
     }
     if let Some(mib) = ram {
-        if mib < 512 {
-            return Err("minimum RAM hint is 512 MiB".into());
+        if mib < 128 {
+            return Err("--ram-mib needs at least 128".into());
         }
-        let block_mib = (fmt.len() as u64 * 100000).div_ceil(1048576);
-        let node_mib = (fmt.len() as u64 * size as u64).div_ceil(1048576);
-        // Measured on the partition route: about 22 MiB of resident memory per
-        // decoding thread (batches in flight, routing keys, compression).
-        let per_lane = 16 + 2 * (block_mib + node_mib);
-        threads = threads.min(((mib - 320) / per_lane).max(1) as usize);
+        if mib < 512 && (disk_only || compact) {
+            return Err("--disk and --compact need --ram-mib 512 or more".into());
+        }
         budget = budget.min((mib - 128).saturating_mul(4) / 5);
         // Inputs above the packed budget take the single-pass partition route.
         // Choose --compact instead when temporary disk space is scarce.
         if !disk_only && !compact && record_bytes > budget.saturating_mul(1048576) {
             partition = true;
+        }
+        if partition || mib < 512 {
+            threads = threads.min(fast::spill::workers(mib, fmt.len() as usize, size as usize));
+        } else {
+            // Measured on the other routes: about 22 MiB of resident memory
+            // per thread for 36-byte records.
+            let mebibytes = |records: u64| (fmt.len() as u64 * records).div_ceil(1048576);
+            let per_lane = 16 + 2 * (mebibytes(100_000) + mebibytes(size as u64));
+            threads = threads.min(((mib - 320) / per_lane).max(1) as usize);
+        }
+        if partition {
+            fast::one_heap();
         }
     }
     rayon::ThreadPoolBuilder::new()
@@ -270,7 +279,12 @@ fn run() -> Result<()> {
         "disk"
     };
     let subtree = fast::subtree_bytes(ram, fmt.len() as usize, size as usize);
-    let (pool, part) = fast::spill::budgets(ram, fmt.len() as usize, size as usize);
+    let mut budgets = fast::spill::Budgets::new(
+        ram,
+        fmt.len() as usize,
+        size as usize,
+        rayon::current_num_threads(),
+    );
     // Test hooks: shrink the budgets so small inputs exercise every path.
     let hook = |name: &str, v: usize| {
         std::env::var(name)
@@ -278,10 +292,10 @@ fn run() -> Result<()> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(v)
     };
-    let (pool, part) = (
-        hook("NIVORA_POOL_BYTES", pool),
-        hook("NIVORA_PARTITION_POINTS", part),
-    );
+    budgets.pool = hook("NIVORA_POOL_BYTES", budgets.pool);
+    budgets.part = hook("NIVORA_PARTITION_POINTS", budgets.part);
+    budgets.idle = hook("NIVORA_GRID_IDLE", budgets.idle);
+    let (pool, part) = (budgets.pool, budgets.part);
     if partition && part > u32::MAX as usize / 2 {
         return Err("partition budget too large".into());
     }
@@ -298,8 +312,7 @@ fn run() -> Result<()> {
         dir,
         state,
         signature,
-        pool,
-        part,
+        budgets,
         interval: std::time::Duration::from_secs(interval),
         ram: ram.map(|mib| mib as usize * 1024 * 1024),
     };
