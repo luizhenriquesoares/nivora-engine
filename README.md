@@ -30,10 +30,10 @@ output on every run.
 
 | | |
 |---|---|
-| **Real 80 GB** | 5.66 billion real ICGC points, 80.23 GB LAZ, into one COPC in 1 h 40 min with 640 MiB peak RSS, on a USB hard disk |
+| **Real 80 GB** | 5.66 billion real ICGC points, 80.23 GB LAZ, into one COPC on a USB hard disk: 1 h 40 min at 640 MiB peak RSS, or 2 h 34 min at 257 MiB with a `kill -9` and resume on the way |
 | **Scale** | 21.7 billion points, 86 GB LAZ, into one 97 GB COPC |
 | **Speed** | 2.36 billion points in 4 min 30 s on a MacBook Air M4 |
-| **Memory** | 856 MiB peak RSS for that run with `--ram-mib 1024` |
+| **Memory** | About 200 MiB peak RSS for 93 million real points with `--ram-mib 256`; 856 MiB for the 2.36 billion point run with `--ram-mib 1024` |
 | **Recovery** | `--resume` continues after `kill -9` in either pass, with byte-identical output |
 | **Determinism** | The same input and options give the same COPC, also after interruptions |
 | **Portability** | One binary for macOS, Linux and Windows; NEON on ARM |
@@ -49,6 +49,7 @@ target/release/nivora convert input.laz -o result.copc.laz --ram-mib 1024 --resu
 ```
 
 If the input has no coordinate system, add `--wkt crs.wkt` to both commands.
+Use `--ram-mib 256` to keep memory low; see [low memory](#low-memory).
 To resume an interrupted conversion, run the same command again with the
 input unchanged. Prebuilt Windows, macOS and Linux archives come from the
 [build workflow](.github/workflows/release.yml).
@@ -80,7 +81,7 @@ nivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition
 | Route | When | Trade-off |
 |---|---|---|
 | Memory | The input fits the budget | Fastest, no scratch |
-| Partition (v0.8) | Default for large inputs with `--ram-mib` | Decodes once, about 1.3x the LAZ size in scratch |
+| Partition (v0.8) | Default for large inputs with `--ram-mib` | Decodes once, about 1.1x to 1.8x the LAZ size in scratch, more at low budgets |
 | Compact | `--compact`, little free disk | Smallest scratch, rereads the source |
 | Disk | `--disk`, plenty of disk | Whole records on scratch files |
 
@@ -113,6 +114,8 @@ Across every stage `--ram-mib` splits one budget between batches, partitions,
 buffers and workers, and a rayon pool runs one block or node per core. The
 occupancy grids of the octree grow with the cloud, but almost all of them are
 idle at any time: idle grids move to the scratch log and come back on demand.
+Budgets under 512 MiB also run fewer workers, because each one holds its own
+buffers: with 256 MiB and PF8 points, four workers instead of the former seven.
 
 ```mermaid
 flowchart LR
@@ -209,6 +212,40 @@ difference reflects the hard disk, not the build: two runs on one USB disk
 vary by at least 20%, and they do not compare codec versions. The COPC opens
 in Nivora Studio.
 
+### Low memory
+
+**80 GB with `--ram-mib 256`.** The same Barcelona file, machine and USB hard
+disk, killed once with `kill -9` after 30 minutes and resumed:
+
+| | `--ram-mib 1024`, two runs | `--ram-mib 256`, killed and resumed |
+|---|---:|---:|
+| Peak RSS | 640 and 623 MiB | **257 MiB** before the kill, **254 MiB** after |
+| Conversion time | 1 h 40 min and 2 h 01 min | 2 h 34 min (9,229 s) |
+| Peak scratch | 91.1 GB | 126.1 GB |
+
+Peak memory fell by about 60%, for more scratch and a longer run. The times are
+not a clean comparison: the builds differ, one run includes the interruption,
+and this disk alone varies by at least 20%. The run resumed at the block of the
+last checkpoint, and its COPC has the same SHA-256 as the one from a
+`--ram-mib 1024` run after normalizing the LAS producer field. It used commit
+`eb6ecda`, with up to seven workers; the current four-worker setting has not
+been run at 80 GB.
+
+**93 million points, internal SSD.** Four ICGC tiles in one 1.36 GB LAZ,
+`--threads 8`, on the same MacBook Air M4:
+
+| Budget | Workers | Peak RSS | Time | Peak scratch | Runs |
+|---|---:|---:|---:|---:|---:|
+| `--ram-mib 512` | 8 | 323–335 MiB | 21.7–31.0 s | 1.85 GB | 6 |
+| `--ram-mib 256`, before | 7 | 236–243 MiB | 23.6–30.4 s | 2.10 GB | 6 |
+| `--ram-mib 256`, now | 4 | **199–204 MiB** | 31.1–32.4 s | 2.00 GB | 2 |
+| `--ram-mib 128` | 3 | 125–129 MiB | 30.6–35.3 s | 2.40 GB | 2 |
+
+All outputs whose hash was taken are identical after the same normalization.
+The laptop was in use, partly on battery, so differences of a few seconds are
+noise. At 512 MiB the previous build peaked lower, at 250–257 MiB, because it
+ran five workers instead of eight; choose 256 when memory matters.
+
 ### First 80 GB conversion · synthetic
 
 A synthetic mosaic of 515 Anoeta copies (86 GB LAZ, 21.7 billion points)
@@ -236,7 +273,9 @@ With `--resume`, progress is checkpointed every 15 seconds
 checkpoint in either pass: the first pass from the last saved input block, the
 second from the last committed partition. Five consecutive kills on a
 337M-point input, a kill in the second pass of a 2.02 billion point input and
-13 kills during a real ICGC tile all finished with byte-identical output. A
+13 kills during a real ICGC tile all finished with byte-identical output. So
+did one kill in the first pass of the real 80 GB conversion, a third of the way
+through the input, apart from the producer field. A
 damaged checkpoint is detected by its checksum and the conversion restarts.
 
 ## Limitations
@@ -246,11 +285,10 @@ damaged checkpoint is detected by its checksum and the conversion restarts.
 - No reprojection: the engine carries WKT and supported Extra Bytes, not
   arbitrary metadata.
 - `--ram-mib` is a planning budget, not an enforced ceiling. The synthetic
-  80 GB baseline run exceeded it (1,863 MiB against 1,024); the real 80 GB
-  run on the current build stayed at 640 MiB.
-- Both 80 GB results ran on a USB hard disk. An 80 GB run on an SSD, a kill
-  and resume at that size, and untwine or PDAL on the same input are not yet
-  measured.
+  80 GB baseline run exceeded it (1,863 MiB against 1,024). The real 80 GB
+  runs peaked at 640 MiB with a budget of 1,024 and at 257 MiB with 256.
+- All 80 GB results ran on a USB hard disk. An 80 GB run on an SSD, and untwine
+  or PDAL on the same input, are not yet measured.
 - Do not mix checkpoints across minor versions (v0.7 with v0.8).
 
 ## Documentation
