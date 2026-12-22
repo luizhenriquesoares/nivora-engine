@@ -14,11 +14,15 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
-// Above the leaf limit, so a planned split usually replays from memory.
+/// Most records of a scratch block. Above the leaf limit, so a planned split
+/// usually replays from memory. Small ceilings use smaller blocks.
 const FLUSH: usize = 131_072;
 const NONE: u32 = u32::MAX;
 /// Ranges of a group closer than this are read in one request, gap included:
@@ -28,10 +32,11 @@ const GAP: u64 = 256 << 10;
 /// compressed bytes would sit in memory beside the decoded points, and
 /// large partitions gain little since their ranges are large already.
 const GATHER_MAX: u64 = 16 << 20;
+// 07: occupancy grids may lie in the log.
 // 06: segments may live on a second, faster drive. 05: hierarchy entries
 // in their own append-only log, counted and hashed here. 04: one log of segments instead of a file per partition. A state
 // of an older format starts over.
-const MAGIC: &[u8; 8] = b"NIVSPL06";
+const MAGIC: &[u8; 8] = b"NIVSPL07";
 /// zstd level of scratch blocks. On real tiles level 3 is 3–4% smaller than
 /// level 1 and no slower, because less data reaches the disk.
 const LEVEL: i32 = 3;
@@ -45,10 +50,7 @@ pub struct Config {
     /// State file. When set, partitions and progress survive a crash.
     pub state: Option<PathBuf>,
     pub signature: [u8; 32],
-    /// Bytes of records that may wait in memory during the first pass.
-    pub pool: usize,
-    /// Largest partition, in points, that the second pass loads at once.
-    pub part: usize,
+    pub budgets: Budgets,
     pub interval: Duration,
     /// Resident memory ceiling in bytes (`--ram-mib`). When set, the first
     /// pass reads the process's resident size after every batch and shrinks
@@ -56,13 +58,66 @@ pub struct Config {
     pub ram: Option<usize>,
 }
 
-pub fn budgets(ram: Option<u64>, width: usize, limit: usize) -> (usize, usize) {
-    let mib = ram.unwrap_or(1024).clamp(512, 4096) as usize;
-    let spare = mib - 300;
-    let pool = spare * 3 / 10;
-    // Two partitions are alive at once: one being indexed, one being encoded.
-    let part = (spare * 28 / 100 * 1024 * 1024 / (width + 12)).max(limit * 4);
-    (pool * 1024 * 1024, part)
+/// How the partition route divides its memory. Nothing here changes the output.
+#[derive(Clone, Copy, Debug)]
+pub struct Budgets {
+    /// Bytes of records that may wait in memory during the first pass.
+    pub pool: usize,
+    /// Largest partition, in points, that the second pass loads at once.
+    pub part: usize,
+    /// Records of a full scratch block.
+    pub flush: usize,
+    /// Batches being decoded ahead of the router, 1 or 2.
+    pub lanes: usize,
+    /// Scratch blocks decoded at once when a partition is read back.
+    pub batch: usize,
+    /// Points sampled to predict dense regions.
+    pub sample: usize,
+    /// Batches an occupancy grid stays in memory after its last visit.
+    pub idle: usize,
+}
+
+/// Memory of one worker on this route: a decoded block being routed, another
+/// being decoded, their routing keys and the compression buffers.
+fn lane_mib(width: usize, limit: usize) -> usize {
+    8 + (width * BLOCK).div_ceil(1 << 20) + (width * limit).div_ceil(1 << 20)
+}
+
+/// Workers that fit in half of the ceiling, the half `Budgets` leaves free.
+pub fn workers(ram: u64, width: usize, limit: usize) -> usize {
+    (ram as usize / 2 / lane_mib(width, limit)).max(1)
+}
+
+impl Budgets {
+    pub fn new(ram: Option<u64>, width: usize, limit: usize, threads: usize) -> Self {
+        let mib = ram.unwrap_or(1024).clamp(128, 4096) as usize;
+        let spare = mib - (mib / 2).min(300);
+        let pool = spare * 3 / 10 * 1024 * 1024;
+        // Two partitions are alive at once: one being indexed, one being encoded.
+        let part = (spare * 28 / 100 * 1024 * 1024 / (width + 12)).max(limit * 4);
+        let ahead = threads * (lane_mib(width, limit) + (width * BLOCK).div_ceil(1 << 20) + 1);
+        Self {
+            part,
+            lanes: if mib / 2 >= ahead { 2 } else { 1 },
+            sample: (mib * 2048).min(2_000_000),
+            ..Self::blocks(pool, width, threads)
+        }
+    }
+    /// Block sizes that follow from the pool: about sixteen full blocks fit in
+    /// it, and reading a partition back never decodes more than a pool.
+    fn blocks(pool: usize, width: usize, threads: usize) -> Self {
+        let fit = (pool / (16 * width)).max(1);
+        let flush = (1usize << fit.ilog2()).clamp(16_384, FLUSH);
+        Self {
+            pool,
+            part: 0,
+            flush,
+            lanes: 1,
+            batch: (pool / (flush * (width + 8))).clamp(1, threads.clamp(1, 16)),
+            sample: 0,
+            idle: 8,
+        }
+    }
 }
 
 /// Occupancy of one node's 128³ cells. Scans fill thin sheets of the cube, so
@@ -113,6 +168,57 @@ impl Grid {
     fn bytes(&self) -> usize {
         Self::BASE + self.chunks.len() * 64
     }
+    /// The occupied chunks, compressed, behind a hash of the compressed bytes.
+    fn pack(&self) -> std::io::Result<Vec<u8>> {
+        let used = || self.index.iter().enumerate().filter(|(_, at)| **at != 0);
+        let mut raw = Vec::with_capacity(self.chunks.len() * 66);
+        for (chunk, _) in used() {
+            raw.extend_from_slice(&(chunk as u16).to_le_bytes());
+        }
+        for (_, &at) in used() {
+            for word in self.chunks[at as usize - 1] {
+                raw.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        let body = zstd::bulk::compress(&raw, 1)?;
+        let mut out = hash(&body).to_le_bytes().to_vec();
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+    fn unpack(bytes: &[u8]) -> Result<Self> {
+        let (sum, body) = bytes.split_at_checked(8).ok_or("damaged grid")?;
+        if hash(body).to_le_bytes() != sum {
+            return Err("damaged grid".into());
+        }
+        let raw = zstd::bulk::decompress(body, 4096 * 66)?;
+        let n = raw.len() / 66;
+        let mut grid = Self::new();
+        grid.chunks.reserve_exact(n);
+        for (k, words) in raw[2 * n..].chunks_exact(64).enumerate() {
+            let chunk = u16::from_le_bytes([raw[2 * k], raw[2 * k + 1]]) as usize;
+            if chunk >= 4096 || grid.index[chunk] != 0 {
+                return Err("damaged grid".into());
+            }
+            grid.chunks
+                .push(std::array::from_fn(|i| get64(words, 8 * i)));
+            grid.index[chunk] = k as u16 + 1;
+        }
+        Ok(grid)
+    }
+}
+
+/// What an inner node still knows about its cells.
+enum Cells {
+    /// It holds all the representatives it may keep: it only forwards.
+    Full,
+    Hot(Grid),
+    /// No point came by for a while: the grid lies in the log as `file`.
+    /// Scanners and tiles sweep the ground, so nearly every grid is idle at
+    /// any time, and they are the one structure that grows with the cloud.
+    Cold {
+        file: u32,
+        len: u32,
+    },
 }
 
 /// Small open-addressing set of non-negative keys, sized for one block.
@@ -149,7 +255,9 @@ impl Seen {
 }
 
 struct Inner {
-    grid: Option<Grid>,
+    cells: Cells,
+    /// Last batch in which a point looked at the grid.
+    seen: AtomicU32,
     children: [u32; 8],
 }
 struct Slot {
@@ -200,8 +308,13 @@ pub(super) struct Router {
     plan: Vec<u64>,
     scale: f64,
     replay_time: Duration,
+    /// Bytes of the grids in memory.
     grids: usize,
     grid_peak: usize,
+    /// Batches routed so far, the clock idle grids are measured by.
+    epoch: u32,
+    stored_grids: u64,
+    loaded_grids: u64,
     /// Time the last checkpoint took. Checkpoints wait at least ten times
     /// that, so they never take more than a tenth of the run.
     save_cost: Duration,
@@ -651,14 +764,20 @@ fn write_jobs(
 }
 
 // Load one partition as packed blocks of exactly BLOCK records.
-fn load(mut blocks: Blocks, count: u64, w: usize, h: &las::Header) -> Result<Vec<las::PointData>> {
+fn load(
+    mut blocks: Blocks,
+    count: u64,
+    w: usize,
+    h: &las::Header,
+    at_once: usize,
+) -> Result<Vec<las::PointData>> {
     let mut left = usize::try_from(count)?;
     let mut out = Vec::with_capacity(left.div_ceil(BLOCK));
     let mut cur = Vec::with_capacity(left.min(BLOCK) * w);
     let codec = Codec::of(h);
     loop {
         let mut batch = Vec::new();
-        while batch.len() < 16 {
+        while batch.len() < at_once {
             match blocks.next()? {
                 Some(b) => batch.push(b),
                 None => break,
@@ -742,12 +861,16 @@ impl Router {
         (b - a) as f64 * self.scale
     }
     fn slot(&mut self, key: VoxelKey) -> u32 {
-        let planned = key.level < 30 && self.estimate(key) > self.cfg.part as f64 * 0.75;
+        let planned = key.level < 30 && self.estimate(key) > self.cfg.budgets.part as f64 * 0.75;
         self.slots.push(Slot {
             planned,
             flushed: false,
             queued: false,
-            trigger: if planned { self.limit } else { self.cfg.part } as u64,
+            trigger: if planned {
+                self.limit
+            } else {
+                self.cfg.budgets.part
+            } as u64,
             key,
             count: 0,
             buf: Vec::new(),
@@ -795,6 +918,9 @@ impl Router {
             replay_time: Duration::ZERO,
             grids: 0,
             grid_peak: 0,
+            epoch: 0,
+            stored_grids: 0,
+            loaded_grids: 0,
             save_cost: Duration::ZERO,
         };
         r.store.lock().unwrap().ephemeral = r.cfg.state.is_none();
@@ -845,20 +971,21 @@ impl Router {
     // Append whole records to a partition buffer, retiring it whenever it fills.
     fn store(&mut self, i: usize, mut bytes: &[u8]) {
         let w = self.width;
+        let full = self.cfg.budgets.flush * w;
         while !bytes.is_empty() {
             let s = &mut self.slots[i];
-            let take = bytes.len().min(FLUSH * w - s.buf.len());
+            let take = bytes.len().min(full - s.buf.len());
             let need = s.buf.len() + take;
             if need > s.buf.capacity() {
                 let old = s.buf.capacity();
-                let goal = need.max(old * 2).clamp(64 * w, FLUSH * w);
+                let goal = need.max(old * 2).clamp(64 * w, full);
                 s.buf.reserve_exact(goal - s.buf.len());
                 self.pending += s.buf.capacity() - old;
             }
             s.buf.extend_from_slice(&bytes[..take]);
             s.count += (take / w) as u64;
             bytes = &bytes[take..];
-            if s.buf.len() == FLUSH * w {
+            if s.buf.len() == full {
                 self.retire(i);
             }
         }
@@ -874,7 +1001,7 @@ impl Router {
         // Any node above the leaf limit is an inner node of the final tree,
         // so splitting early is always valid. Do it where the sample predicts
         // an oversized partition: the replayed prefix stays short.
-        let over = s.count > self.cfg.part as u64;
+        let over = s.count > self.cfg.budgets.part as u64;
         if !over && !(s.planned && s.count > self.limit as u64) {
             return Ok(());
         }
@@ -909,7 +1036,8 @@ impl Router {
         s.trigger = u64::MAX;
         s.file = self.next_file;
         s.inner = Some(Inner {
-            grid: Some(Grid::new()),
+            cells: Cells::Hot(Grid::new()),
+            seen: AtomicU32::new(self.epoch),
             children: [NONE; 8],
         });
         self.next_file += 1;
@@ -918,7 +1046,7 @@ impl Router {
     }
     /// Buffer bytes allowed once the occupancy grids have taken their share.
     fn room(&self) -> usize {
-        let pool = (self.cfg.pool as f64 * self.squeeze) as usize;
+        let pool = (self.cfg.budgets.pool as f64 * self.squeeze) as usize;
         let held = self.grids + self.queued + self.staged_bytes + self.writing;
         pool.saturating_sub(held).max(pool / 8)
     }
@@ -1013,7 +1141,7 @@ impl Router {
         let (w, codec) = (self.width, self.codec);
         loop {
             let mut batch = Vec::new();
-            while batch.len() < 16 {
+            while batch.len() < self.cfg.budgets.batch {
                 match blocks.next()? {
                     Some(b) => batch.push(b),
                     None => break,
@@ -1059,6 +1187,13 @@ impl Router {
     ) -> Result<Option<u32>> {
         loop {
             let limit = self.limit as u64;
+            if let Some(Inner {
+                cells: Cells::Cold { file, len },
+                ..
+            }) = self.slots[i].inner
+            {
+                self.load_grid(i, file, len)?;
+            }
             let s = &mut self.slots[i];
             let Some(inner) = &mut s.inner else {
                 if defer {
@@ -1074,12 +1209,13 @@ impl Router {
             } else {
                 c.cell(s.key, p)
             };
-            if let Some(grid) = &mut inner.grid {
+            if let Cells::Hot(grid) = &mut inner.cells {
+                *inner.seen.get_mut() = self.epoch;
                 if !grid.get(cell) {
                     self.grids += grid.set(cell);
                     if s.count + 1 == limit {
                         self.grids -= grid.bytes();
-                        inner.grid = None;
+                        inner.cells = Cells::Full;
                     }
                     self.grid_peak = self.grid_peak.max(self.grids);
                     self.store(i, p);
@@ -1124,7 +1260,14 @@ impl Router {
             let shift = (DEEP - s.key.level) as u32;
             let axis = |at: u32| ((code >> at >> shift) & 127) as usize;
             let (x, y, z) = (axis(42), axis(21), axis(0));
-            if let Some(grid) = &inner.grid {
+            if let Cells::Cold { .. } = inner.cells {
+                // The serial path brings the grid back.
+                return (i as u32, 0);
+            }
+            if let Cells::Hot(grid) = &inner.cells {
+                if inner.seen.load(Relaxed) != self.epoch {
+                    inner.seen.store(self.epoch, Relaxed);
+                }
                 let cell = (x * GRID + y) * GRID + z;
                 if !grid.get(cell) && seen.insert((i as u64) << 21 | cell as u64) {
                     return (i as u32, 0);
@@ -1149,6 +1292,7 @@ impl Router {
     /// routing point by point.
     pub(super) fn feed(&mut self, c: &Cloud, blocks: &[(&[u8], &[u64])]) -> Result<()> {
         let w = self.width;
+        let full = self.cfg.budgets.flush * w;
         let frozen = &*self;
         // Key = partition << 32 | index in block. `serial` holds the points
         // that stopped at an inner node, with that node.
@@ -1257,12 +1401,12 @@ impl Router {
                         let k = key as u32 as usize;
                         if s.buf.len() + w > s.buf.capacity() {
                             let old = s.buf.capacity();
-                            let goal = (s.buf.len() + w).max(old * 2).clamp(64 * w, FLUSH * w);
+                            let goal = (s.buf.len() + w).max(old * 2).clamp(64 * w, full);
                             s.buf.reserve_exact(goal - s.buf.len());
                             delta += (s.buf.capacity() - old) as isize;
                         }
                         s.buf.extend_from_slice(&bytes[k * w..(k + 1) * w]);
-                        if s.buf.len() >= FLUSH * w {
+                        if s.buf.len() >= full {
                             delta -= s.buf.capacity() as isize;
                             retired.push(std::mem::take(&mut s.buf));
                             s.flushed = true;
@@ -1300,13 +1444,71 @@ impl Router {
     /// Occupancy grids only choose which points stay in inner nodes while
     /// routing. Once every point is routed, the second pass never reads
     /// them: drop them, so they neither hold memory nor fill every state.
-    fn drop_grids(&mut self) {
+    fn drop_grids(&mut self) -> Result<()> {
+        let mut store = self.store.lock().unwrap();
         for s in &mut self.slots {
-            if let Some(inner) = &mut s.inner {
-                inner.grid = None;
+            if let Some(inner) = &mut s.inner
+                && let Cells::Cold { file, .. } = std::mem::replace(&mut inner.cells, Cells::Full)
+            {
+                store.remove(file);
             }
         }
+        if self.cfg.state.is_none() {
+            store.collect()?;
+        }
         self.grids = 0;
+        Ok(())
+    }
+    /// Move the grids no point has visited for a while to the log, once they
+    /// take a real share of the pool. A grid that is needed again comes back
+    /// with `load_grid`. Input without any spatial order visits every grid in
+    /// every batch: then they all stay here, as nothing would be gained.
+    fn store_idle_grids(&mut self) -> Result<()> {
+        self.epoch += 1;
+        if self.grids <= self.cfg.budgets.pool / 16 {
+            return Ok(());
+        }
+        let mut store = self.store.lock().unwrap();
+        for s in &mut self.slots {
+            let Some(inner) = &mut s.inner else { continue };
+            let Cells::Hot(grid) = &inner.cells else {
+                continue;
+            };
+            if self.epoch - inner.seen.load(Relaxed) <= self.cfg.budgets.idle as u32 {
+                continue;
+            }
+            let bytes = grid.pack()?;
+            let file = self.next_file;
+            self.next_file += 1;
+            store.append(file, &bytes)?;
+            self.grids -= grid.bytes();
+            self.stored_grids += 1;
+            inner.cells = Cells::Cold {
+                file,
+                len: bytes.len() as u32,
+            };
+        }
+        store.flush()?;
+        Ok(())
+    }
+    fn load_grid(&mut self, i: usize, file: u32, len: u32) -> Result<()> {
+        let mut store = self.store.lock().unwrap();
+        let mut bytes = vec![0; len as usize];
+        Ranges::new(store.dirs(), store.extents(file)).read_exact(&mut bytes)?;
+        let grid = Grid::unpack(&bytes)?;
+        // As in `discard`: the last state may still point at these bytes.
+        store.remove(file);
+        if self.cfg.state.is_none() {
+            store.collect()?;
+        }
+        drop(store);
+        self.grids += grid.bytes();
+        self.grid_peak = self.grid_peak.max(self.grids);
+        self.loaded_grids += 1;
+        let inner = self.slots[i].inner.as_mut().expect("an inner node");
+        *inner.seen.get_mut() = self.epoch;
+        inner.cells = Cells::Hot(grid);
+        Ok(())
     }
     fn flush_all(&mut self) -> Result<()> {
         for i in 0..self.slots.len() {
@@ -1387,11 +1589,19 @@ impl Router {
             match &s.inner {
                 None => b.push(0),
                 Some(inner) => {
-                    b.push(1 + inner.grid.is_some() as u8);
+                    b.push(match inner.cells {
+                        Cells::Full => 1,
+                        Cells::Hot(_) => 2,
+                        Cells::Cold { .. } => 3,
+                    });
                     for c in inner.children {
                         b.extend_from_slice(&c.to_le_bytes());
                     }
-                    if let Some(grid) = &inner.grid {
+                    if let Cells::Cold { file, len } = inner.cells {
+                        b.extend_from_slice(&file.to_le_bytes());
+                        b.extend_from_slice(&len.to_le_bytes());
+                    }
+                    if let Cells::Hot(grid) = &inner.cells {
                         b.extend_from_slice(&(grid.chunks.len() as u16).to_le_bytes());
                         for (chunk, &at) in grid.index.iter().enumerate() {
                             if at != 0 {
@@ -1502,7 +1712,7 @@ impl Router {
                         return Err("invalid child".into());
                     }
                 }
-                let grid = if kind == 2 {
+                let cells = if kind == 2 {
                     let mut grid = Grid::new();
                     for _ in 0..u16::from_le_bytes(take(2)?.try_into()?) {
                         let chunk = u16::from_le_bytes(take(2)?.try_into()?) as usize;
@@ -1517,11 +1727,20 @@ impl Router {
                         grid.index[chunk] = grid.chunks.len() as u16;
                     }
                     grids += grid.bytes();
-                    Some(grid)
+                    Cells::Hot(grid)
+                } else if kind == 3 {
+                    Cells::Cold {
+                        file: u32::from_le_bytes(take(4)?.try_into()?),
+                        len: u32::from_le_bytes(take(4)?.try_into()?),
+                    }
                 } else {
-                    None
+                    Cells::Full
                 };
-                Some(Inner { grid, children })
+                Some(Inner {
+                    cells,
+                    seen: AtomicU32::new(0),
+                    children,
+                })
             };
             live += disk;
             slots.push(Slot {
@@ -1529,7 +1748,7 @@ impl Router {
                 flushed: disk > 0,
                 queued: false,
                 trigger: if kind == 0 {
-                    self.cfg.part as u64
+                    self.cfg.budgets.part as u64
                 } else {
                     u64::MAX
                 },
@@ -1553,6 +1772,14 @@ impl Router {
             let held: u64 = store.extents(s.file).iter().map(|e| e.len).sum();
             if held != s.disk {
                 return Err("partition ranges do not match the recorded size".into());
+            }
+            if let Some(Inner {
+                cells: Cells::Cold { file, len },
+                ..
+            }) = s.inner
+                && store.extents(file).iter().map(|e| e.len).sum::<u64>() != len as u64
+            {
+                return Err("grid ranges do not match the recorded size".into());
             }
         }
         let mut v = [0u64; 4];
@@ -1621,7 +1848,7 @@ impl Router {
         };
         let inner = self.slots.iter().filter(|s| s.inner.is_some()).count();
         eprintln!(
-            "scratch_fast_peak_bytes={} scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} scratch_read_bytes={} scratch_gather_requests={} scratch_streamed_ranges={} partitions={} inner_partitions={} grid_peak_bytes={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
+            "scratch_fast_peak_bytes={} scratch_peak_bytes={} scratch_live_peak_bytes={} scratch_written_bytes={} scratch_read_bytes={} scratch_gather_requests={} scratch_streamed_ranges={} partitions={} inner_partitions={} grid_peak_bytes={} grids_stored={} grids_loaded={} replayed_points={} replay_ms={} governor_min_share={:.3} sampled_rss_peak_mib={}",
             fast_bytes,
             disk_peak,
             self.peak,
@@ -1632,6 +1859,8 @@ impl Router {
             self.slots.len(),
             inner,
             self.grid_peak,
+            self.stored_grids,
+            self.loaded_grids,
             self.replayed,
             self.replay_time.as_millis(),
             self.squeeze_min,
@@ -1683,11 +1912,11 @@ pub(super) fn run<W: Durable>(
         let width = shared.width;
         // Decode a thin, evenly spaced sample to learn where the cloud is dense.
         // The estimate only decides when to split. It never changes the result.
-        if h.number_of_points() > router.cfg.part as u64 && blocks >= 64 {
+        if h.number_of_points() > router.cfg.budgets.part as u64 && blocks >= 64 {
             let now = Instant::now();
             let step = (blocks / 4096).max(16);
             let picks: Vec<usize> = (step / 2..blocks).step_by(step).collect();
-            let thin = (picks.len() * BLOCK / 2_000_000).max(16);
+            let thin = (picks.len() * BLOCK / router.cfg.budgets.sample).max(16);
             let mut codes = Vec::new();
             let mut sampled = 0u64;
             for group in picks.chunks(stride) {
@@ -1705,14 +1934,14 @@ pub(super) fn run<W: Durable>(
             for i in 0..router.slots.len() {
                 let key = router.slots[i].key;
                 let planned =
-                    key.level < 30 && router.estimate(key) > router.cfg.part as f64 * 0.75;
+                    key.level < 30 && router.estimate(key) > router.cfg.budgets.part as f64 * 0.75;
                 let s = &mut router.slots[i];
                 s.planned = planned;
                 if s.inner.is_none() && !s.queued {
                     s.trigger = if planned {
                         router.limit
                     } else {
-                        router.cfg.part
+                        router.cfg.budgets.part
                     } as u64;
                 }
             }
@@ -1760,12 +1989,13 @@ pub(super) fn run<W: Durable>(
         let load = &load;
         let start = first;
         std::thread::scope(|scope| -> Result<()> {
+            let lanes = router.cfg.budgets.lanes;
             let mut rx = Vec::new();
-            for lane in 0..2 {
+            for lane in 0..lanes {
                 let (tx, lane_rx) = std::sync::mpsc::sync_channel(0);
                 rx.push(lane_rx);
                 scope.spawn(move || {
-                    for from in (start..blocks).step_by(stride).skip(lane).step_by(2) {
+                    for from in (start..blocks).step_by(stride).skip(lane).step_by(lanes) {
                         let batch = decoders.install(|| load(from));
                         if tx.send(batch).is_err() {
                             break;
@@ -1778,7 +2008,7 @@ pub(super) fn run<W: Durable>(
             let mut turn = 0;
             while first < blocks {
                 let now = Instant::now();
-                let current = rx[turn % 2].recv().map_err(|_| "reader stopped")??;
+                let current = rx[turn % lanes].recv().map_err(|_| "reader stopped")??;
                 turn += 1;
                 *read_time += now.elapsed();
                 let now = Instant::now();
@@ -1807,6 +2037,7 @@ pub(super) fn run<W: Durable>(
                 fed?;
                 router.boundary(shared)?;
                 router.stage();
+                router.store_idle_grids()?;
                 router.govern()?;
                 *split_time += now.elapsed();
                 first = (first + stride).min(blocks);
@@ -1822,7 +2053,7 @@ pub(super) fn run<W: Durable>(
         // Free the whole buffer pool and the routing grids before the second
         // pass needs their memory.
         router.flush_all()?;
-        router.drop_grids();
+        router.drop_grids()?;
         if router.cfg.state.is_some() {
             em.entries.sync()?;
             let empty = em.entries.digest();
@@ -1882,6 +2113,7 @@ pub(super) fn run<W: Durable>(
     // One partition is loaded and indexed while the previous one is encoded.
     // The rendezvous channel keeps at most two partitions in memory.
     type Built = (Cloud, Vec<Node>, Duration);
+    let at_once = router.cfg.budgets.batch;
     let build = |u: &Unit, blocks: Blocks| -> std::result::Result<Built, String> {
         let now = Instant::now();
         let len = u32::try_from(u.count).map_err(|e| e.to_string())?;
@@ -1890,7 +2122,7 @@ pub(super) fn run<W: Durable>(
         }
         let c = Cloud {
             pool: Pool::default(),
-            blocks: load(blocks, u.count, template.width, h).map_err(|e| e.to_string())?,
+            blocks: load(blocks, u.count, template.width, h, at_once).map_err(|e| e.to_string())?,
             width: template.width,
             low: template.low,
             scale: template.scale,
@@ -1917,7 +2149,7 @@ pub(super) fn run<W: Durable>(
     while at < units.len() {
         let mut end = at + 1;
         let mut points = units[at].count;
-        while end < units.len() && points + units[end].count <= router.cfg.part as u64 {
+        while end < units.len() && points + units[end].count <= router.cfg.budgets.part as u64 {
             points += units[end].count;
             end += 1;
         }
@@ -2278,9 +2510,36 @@ mod tests {
 
     #[test]
     fn budgets_stay_inside_hint() {
-        let (pool, part) = budgets(Some(1024), 36, 100_000);
-        assert!(pool.max(2 * part * 48) < 450 << 20);
-        assert!(part >= 400_000);
-        assert_eq!(budgets(Some(512), 1024, 60_000).1, 240_000);
+        for (ram, threads) in [(128, 4), (256, 8), (512, 10), (1024, 10), (4096, 32)] {
+            let b = Budgets::new(Some(ram), 36, 100_000, threads);
+            let half = (ram as usize) << 19;
+            assert!(b.pool <= half * 6 / 10 + half, "{b:?}");
+            assert!(2 * b.part * 48 <= (ram as usize) << 20, "{b:?}");
+            assert!(b.part >= 400_000 && b.batch >= 1 && b.lanes >= 1);
+            assert!(b.batch * b.flush * 44 <= b.pool.max(b.flush * 44), "{b:?}");
+        }
+        assert_eq!(Budgets::new(Some(512), 1024, 60_000, 4).part, 240_000);
+        assert_eq!(workers(128, 36, 100_000), 4);
+        assert_eq!(workers(256, 36, 100_000), 8);
+        assert_eq!(workers(128, 300, 100_000), 1);
+    }
+
+    #[test]
+    fn grids_survive_the_log() {
+        let mut grid = Grid::new();
+        let cells: Vec<usize> = (0..5000).map(|i| i * 7919 % GRID.pow(3)).collect();
+        for &c in &cells {
+            grid.set(c);
+        }
+        let bytes = grid.pack().unwrap();
+        let back = Grid::unpack(&bytes).unwrap();
+        assert_eq!(back.bytes(), grid.bytes());
+        assert!((0..GRID.pow(3)).all(|c| back.get(c) == grid.get(c)));
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(Grid::unpack(&bad).is_err());
+        assert!(Grid::unpack(&bytes[..5]).is_err());
+        let empty = Grid::unpack(&Grid::new().pack().unwrap()).unwrap();
+        assert_eq!(empty.bytes(), Grid::BASE);
     }
 }

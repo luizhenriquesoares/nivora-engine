@@ -82,8 +82,8 @@ fn parse(args: &[String]) -> Result<Options> {
             s => o.input = Some(s.into()),
         }
     }
-    if o.ram < 512 {
-        return Err("--ram-mib must be at least 512".into());
+    if o.ram < 128 {
+        return Err("--ram-mib must be at least 128".into());
     }
     Ok(o)
 }

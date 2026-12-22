@@ -1014,7 +1014,23 @@ pub fn current_rss() -> u64 {
         0
     }
 }
+/// glibc gives every thread its own heap and keeps what each one frees. With
+/// this program's steady churn of multi-megabyte buffers that held about
+/// 50 MiB more at no gain in speed, so a run with a ceiling uses one heap.
+/// MALLOC_ARENA_MAX in the environment wins.
+pub(crate) fn one_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: plain call; it only sets a limit of the allocator.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
+}
 pub(crate) fn release_unused() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: only returns free pages to the system.
+    unsafe {
+        libc::malloc_trim(0);
+    }
     #[cfg(target_os = "macos")]
     {
         // Return free pages held by the macOS allocator between disjoint phases.

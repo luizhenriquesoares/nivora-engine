@@ -70,7 +70,7 @@ fn partition_route_stays_under_ram_ceiling() {
     source(&input, 3_000_000);
     fs::write(input.with_extension("wkt"), "LOCAL_CS[\"test\"]").unwrap();
     let mut first = None;
-    for ram in [512u32, 1024] {
+    for ram in [128u32, 256, 512, 1024] {
         let (bytes, peak) = convert(
             &input,
             &dir.path().join(format!("{ram}.copc.laz")),
@@ -98,12 +98,14 @@ fn checkpoints_stay_under_ram_ceiling() {
     source(&input, 3_000_000);
     fs::write(input.with_extension("wkt"), "LOCAL_CS[\"test\"]").unwrap();
     let (plain, _) = convert(&input, &dir.path().join("plain.copc.laz"), 512, &[]);
-    let (saved, peak) = convert(
-        &input,
-        &dir.path().join("saved.copc.laz"),
-        512,
-        &["--resume", "--checkpoint-secs", "0"],
-    );
-    assert!(peak <= 512, "peak {peak} MiB above --ram-mib 512");
-    assert!(plain == saved, "checkpoints changed the output");
+    for ram in [128u32, 512] {
+        let (saved, peak) = convert(
+            &input,
+            &dir.path().join(format!("saved{ram}.copc.laz")),
+            ram,
+            &["--resume", "--checkpoint-secs", "0"],
+        );
+        assert!(peak <= ram as u64, "peak {peak} MiB above --ram-mib {ram}");
+        assert!(plain == saved, "checkpoints changed the output");
+    }
 }

@@ -63,7 +63,7 @@ nivora replay INPUT.laz [--wkt FILE] [--shift-x METRES] [--compact | --partition
 
 | Option | Purpose |
 |---|---|
-| `--ram-mib N` | Memory budget (at least 512). Picks the route and sizes buffers, partitions and workers. A planning budget, not an enforced ceiling. |
+| `--ram-mib N` | Memory budget (at least 128; `--compact` and `--disk` need 512). Picks the route and sizes buffers, partitions and workers. A planning budget, not an enforced ceiling. |
 | `--resume` | Checkpoint progress and continue after an interruption. |
 | `--checkpoint-secs N` | Seconds between checkpoints (default 15). |
 | `--plan` | Print the chosen route and budgets, convert nothing. |
@@ -109,8 +109,10 @@ The partition route, used for inputs larger than memory, makes two passes.
 5. **Output.** A single writer commits nodes in order. The hierarchy is kept in
    an append-only entry log with a SHA-256 and streamed into the COPC at close.
 
-Across every stage `--ram-mib` splits one budget between batches, partitions
-and buffers, and a rayon pool runs one block or node per core.
+Across every stage `--ram-mib` splits one budget between batches, partitions,
+buffers and workers, and a rayon pool runs one block or node per core. The
+occupancy grids of the octree grow with the cloud, but almost all of them are
+idle at any time: idle grids move to the scratch log and come back on demand.
 
 ```mermaid
 flowchart LR
