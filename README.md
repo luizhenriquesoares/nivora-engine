@@ -30,11 +30,11 @@ output on every run.
 
 | | |
 |---|---|
-| **Real 80 GB** | 5.66 billion real ICGC points, 80.23 GB LAZ, into one COPC in 1 h 40 min with 640 MiB peak RSS, on a USB hard disk |
+| **Real 80 GB** | 5.66 billion real ICGC points, 80.23 GB LAZ, into one COPC on a USB hard disk: 1 h 40 min at 640 MiB peak RSS, or 2 h 34 min at 257 MiB |
 | **Scale** | 21.7 billion points, 86 GB LAZ, into one 97 GB COPC |
 | **Speed** | 2.36 billion points in 4 min 30 s on a MacBook Air M4 |
-| **Memory** | 856 MiB peak RSS for that run with `--ram-mib 1024` |
-| **Recovery** | `--resume` continues after `kill -9` in either pass, with byte-identical output |
+| **Memory** | About 200 MiB peak RSS for 93 million real points with `--ram-mib 256`; budgets start at 128 MiB |
+| **Recovery** | `--resume` continues after `kill -9` in either pass, with byte-identical output, also tested at 80 GB |
 | **Determinism** | The same input and options give the same COPC, also after interruptions |
 | **Portability** | One binary for macOS, Linux and Windows; NEON on ARM |
 
@@ -179,6 +179,26 @@ after normalizing the LAS producer field.
 
 [Design, measurements and limitations](benchmark/v08/README.md)
 
+### Low memory
+
+`--ram-mib` now goes down to 128 MiB. Idle occupancy grids move to disk, and
+fewer workers run at low budgets. The output stays byte-identical, and the
+price is some speed and more scratch space.
+
+| Real data, MacBook Air M4 | Budget | Peak RSS | Time |
+|---|---:|---:|---:|
+| 93.4M points, internal SSD | 512 MiB, eight workers | 333 MiB | 23.8 s |
+| 93.4M points, internal SSD | 256 MiB, four workers | **197 MiB** | 28.6 s |
+| 5,663M points (80 GB), USB hard disk | 1024 MiB | 640 MiB | 1 h 40 min |
+| 5,663M points (80 GB), USB hard disk | 256 MiB | **257 MiB** | 2 h 34 min |
+
+The 93.4M rows are medians of three runs. The 80 GB rows are single runs of
+different builds, and the 256 MiB one includes a `kill -9` and a resume. It ran
+before the worker limit was lowered and exceeded its budget by 1.2 MiB.
+We suggest 256 MiB for laptops; 128 MiB works but leaves almost no margin.
+
+[All low-memory measurements](benchmark/v08/low-memory.md)
+
 ### 80 GB of real data · ICGC Barcelona
 
 276 adjacent LiDAR Territorial tiles of Barcelona, merged into one 80.23 GB
@@ -209,6 +229,11 @@ difference reflects the hard disk, not the build: two runs on one USB disk
 vary by at least 20%, and they do not compare codec versions. The COPC opens
 in Nivora Studio.
 
+A third run with `--ram-mib 256` peaked at **257 MiB** and took **2 h 34 min**.
+It was killed with `kill -9` after 30 minutes and resumed from the same block.
+Its scratch peaked at 126 GB, and its COPC is byte-identical to the second one
+after normalizing the producer field.
+
 ### First 80 GB conversion · synthetic
 
 A synthetic mosaic of 515 Anoeta copies (86 GB LAZ, 21.7 billion points)
@@ -235,8 +260,9 @@ With `--resume`, progress is checkpointed every 15 seconds
 (`--checkpoint-secs`). After `kill -9` the same command continues from the last
 checkpoint in either pass: the first pass from the last saved input block, the
 second from the last committed partition. Five consecutive kills on a
-337M-point input, a kill in the second pass of a 2.02 billion point input and
-13 kills during a real ICGC tile all finished with byte-identical output. A
+337M-point input, a kill in the second pass of a 2.02 billion point input,
+13 kills during a real ICGC tile and a kill in the first pass of the real 80 GB
+cloud all finished with byte-identical output. A
 damaged checkpoint is detected by its checksum and the conversion restarts.
 
 ## Limitations
@@ -246,11 +272,13 @@ damaged checkpoint is detected by its checksum and the conversion restarts.
 - No reprojection: the engine carries WKT and supported Extra Bytes, not
   arbitrary metadata.
 - `--ram-mib` is a planning budget, not an enforced ceiling. The synthetic
-  80 GB baseline run exceeded it (1,863 MiB against 1,024); the real 80 GB
-  run on the current build stayed at 640 MiB.
-- Both 80 GB results ran on a USB hard disk. An 80 GB run on an SSD, a kill
-  and resume at that size, and untwine or PDAL on the same input are not yet
-  measured.
+  80 GB baseline run exceeded it (1,863 MiB against 1,024), and the real 80 GB
+  run at 256 MiB peaked at 257 MiB. That run has not been repeated with the
+  current, lower worker limit.
+- An input whose points follow no spatial order keeps all occupancy grids in
+  memory, so its peak still grows with the cloud.
+- All 80 GB results ran on a USB hard disk. An 80 GB run on an SSD, and untwine
+  or PDAL on the same input, are not yet measured.
 - Do not mix checkpoints across minor versions (v0.7 with v0.8).
 
 ## Documentation
@@ -258,6 +286,7 @@ damaged checkpoint is detected by its checksum and the conversion restarts.
 - [Operator guide: routes, storage and recovery](docs/guide.md)
 - [Benchmark guide](docs/bench.md)
 - [v0.8 design, measurements and limitations](benchmark/v08/README.md)
+- [Low memory ceilings](benchmark/v08/low-memory.md)
 - [Memory-first comparison with untwine and PDAL](benchmark/ram/README.md)
 - [Performance report](benchmark/perf061/Report.md)
 
